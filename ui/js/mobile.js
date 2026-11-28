@@ -73,8 +73,73 @@ document.addEventListener(
   true,
 );
 
+// Touch follows the distance the run pane actually moves, including momentum. Wheel
+// input targets an endpoint; CSS interpolates the same fraction used by touch.
+let scrollingRun = null;
+let previousTop = 0;
+let collapse = 0;
+const unit = (n) => Math.min(1, Math.max(0, n));
+
+function setCollapse(value) {
+  const next = unit(value);
+  if (next === collapse) return;
+  collapse = next;
+  root.style.setProperty('--run-collapse', String(next));
+  root.toggleAttribute('data-run-bars-hidden', next === 1);
+}
+
+function resetRunBars() {
+  scrollingRun = null;
+  delete root.dataset.runWheel;
+  setCollapse(0);
+}
+
+function followRunScroll(event) {
+  if (root.dataset.part !== 'run') return;
+  const pane = event.target instanceof Element ? event.target.closest('.runs__part') : null;
+  const wheel = event.type === 'wheel';
+  if (wheel && (event.ctrlKey || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY))) return;
+  if (!wheel && root.hasAttribute('data-run-wheel')) {
+    // Take over an in-flight wheel transition at the displayed position.
+    const displayed = Number(getComputedStyle(root).getPropertyValue('--run-collapse'));
+    delete root.dataset.runWheel;
+    setCollapse(displayed);
+  }
+  scrollingRun = pane;
+  if (wheel) root.dataset.runWheel = event.deltaY > 0 ? 'hide' : 'show';
+  else previousTop = Math.max(0, pane?.scrollTop ?? 0);
+}
+for (const type of ['touchstart', 'wheel']) {
+  document.addEventListener(type, followRunScroll, { capture: true, passive: true });
+}
+document.addEventListener('click', () => { scrollingRun = null; }, true);
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Tab') resetRunBars();
+});
+document.addEventListener('scroll', (event) => {
+  const pane = event.target;
+  if (root.dataset.part !== 'run' || !(pane instanceof Element) || !pane.matches('.runs__part')) return;
+  const top = Math.max(0, Math.min(pane.scrollHeight - pane.clientHeight, pane.scrollTop));
+  const strip = pane.querySelector(':scope > .tabs');
+  if (!strip) return;
+  const tabHeight = strip.offsetHeight;
+  // The strip is also the inline navigation below the run facts. Fade only the
+  // portion that has reached the sticky edge, so those links stay visible in flow.
+  const above = pane.getBoundingClientRect().top - strip.previousElementSibling.getBoundingClientRect().bottom;
+  const overlap = String(unit(above / (tabHeight || 1)));
+  if (strip.style.getPropertyValue('--tab-overlap') !== overlap) strip.style.setProperty('--tab-overlap', overlap);
+  const delta = top - previousTop;
+  previousTop = top;
+  if (top === 0) setCollapse(0);
+  else if (pane === scrollingRun) {
+    if (root.hasAttribute('data-run-wheel')) setCollapse(root.dataset.runWheel === 'hide' ? 1 : 0);
+    else setCollapse(collapse + delta / (back.offsetHeight + tabHeight));
+  }
+}, { capture: true, passive: true });
+
 let lastKey = '';
 function place() {
+  resetRunBars();
   const p = placeOf(location.hash);
   const key = `${p.screen}/${p.level}/${p.part}`;
   root.dataset.screen = p.screen;
@@ -107,6 +172,7 @@ const calm = window.matchMedia?.('(prefers-reduced-motion: reduce)');
 document.addEventListener('click', (event) => {
   const tab = event.target instanceof Element ? event.target.closest('.runs__part > .tabs [role="tab"]') : null;
   if (!tab) return;
+  resetRunBars();
   const strip = tab.closest('.tabs');
   const scroller = strip.parentElement;
   // Not strip.offsetTop: a strip that is already held at the top reports where it is held.

@@ -7,12 +7,15 @@ from pathlib import Path
 from stat import S_ISREG
 from threading import Lock
 from typing import TYPE_CHECKING, Any
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 import msgspec
+from trainner_config.options import ARCHIVE_BACKENDS
+from trainner_data.archive_keys import ArchiveLocked
 from trainner_data.manifests import manifest_filename
 from trainner_data.zip_images import (
     ZipConfigError,
+    paired_zip_names,
     validate_zip_archive,
     validate_zip_dataset,
     zip_archive_stat,
@@ -38,9 +41,23 @@ def _zip_archive_problem(
     archive_version: str,
     manifest: Path | None,
     manifest_version: str | None,
+    backend: str = "zip",
+    key_serial: int | None = None,
+    paired_template: str | None = None,
 ) -> tuple[str, str] | None:
     # Cache only the outcome. Central-directory records and manifest names
     # are released after checking, and the trainer validates its own snapshot.
+    from trainner_data.archive_keys import password_for
+
+    return _inspect_zip_dataset(archive, archive_version, manifest, manifest_version, backend,
+                                password_for(archive_version) if key_serial else None, paired_template=paired_template)
+
+
+def _inspect_zip_dataset(
+    archive: Path, archive_version: str, manifest: Path | None, manifest_version: str | None,
+    backend: str, password: bytes | None, sha256: str | None = None,
+    *, paired_template: str | None = None,
+) -> tuple[str, str] | None:
     names = None
     problem = None
     if manifest is not None:
@@ -51,7 +68,16 @@ def _zip_archive_problem(
             problem = ("meta_info", f"Could not read ZIP manifest {manifest}: {exc}")
     if problem is None:
         try:
-            validate_zip_archive(str(archive), names)
+            if backend == "zip" and paired_template is not None:
+                with ZipFile(archive) as source:
+                    paired_zip_names(str(archive), source, paired_template, names)
+            elif backend == "zip":
+                validate_zip_archive(str(archive), names)
+            else:
+                from trainner_data.stored_archives import check_archive
+
+                if check_archive(str(archive), password, names, sha256, paired_template=paired_template) != archive_version:
+                    raise ValueError("The archive changed during verification.")
         except (BadZipFile, NotImplementedError) as exc:
             problem = ("dataroot_gt", f"Invalid ZIP archive {archive}: {exc}")
         except ValueError as exc:
@@ -64,7 +90,11 @@ def _zip_archive_problem(
     return problem
 
 
-def _zip_dataset_issues(dataset: DatasetOptions, root: Path) -> Iterator[tuple[str, str]]:
+def _zip_dataset_issues(
+    dataset: DatasetOptions, root: Path,
+    credentials: dict[str, tuple[bytes, str | None]] | None = None,
+    matched: set[str] | None = None,
+) -> Iterator[tuple[str, str | ArchiveLocked]]:
     try:
         roots = validate_zip_dataset(dataset)
     except ZipConfigError as exc:
@@ -84,14 +114,38 @@ def _zip_dataset_issues(dataset: DatasetOptions, root: Path) -> Iterator[tuple[s
             yield "meta_info", str(exc)
             return
 
+    paired_template = dataset.filename_tmpl if dataset.type.lower() == "pairedimagedataset" else None
     for index, value in enumerate(roots):
         field = f"dataroot_gt.{index}" if isinstance(dataset.dataroot_gt, list) else "dataroot_gt"
         try:
             archive = local_path(value, root)
-            version = artifact_version(zip_archive_stat(str(archive)))
-            # Concurrent form and launch requests can request the same scan.
-            with _zip_probe_lock:
-                problem = _zip_archive_problem(archive, version, manifest, manifest_version)
+            backend = dataset.io_backend["type"]
+            key_serial = None
+            supplied = None
+            if backend == "zip":
+                version = artifact_version(zip_archive_stat(str(archive)))
+            else:
+                from trainner_data.stored_archives import stored_stat
+                from trainner_data.archive_keys import lookup
+
+                secure = backend == "secure_archive"
+                version = artifact_version(stored_stat(str(archive), secure))
+                if secure:
+                    supplied = (credentials or {}).get(version)
+                    if supplied is None:
+                        key_serial = lookup(version)
+            if supplied is not None:
+                # A launch password must never enter the process-wide preflight cache.
+                problem = _inspect_zip_dataset(
+                    archive, version, manifest, manifest_version, backend, *supplied, paired_template=paired_template
+                )
+                if matched is not None:
+                    matched.add(version)
+            else:
+                with _zip_probe_lock:
+                    problem = _zip_archive_problem(archive, version, manifest, manifest_version, backend, key_serial, paired_template)
+        except ArchiveLocked as exc:
+            yield field, exc
         except (OSError, ValueError) as exc:
             yield field, str(exc)
         else:
@@ -208,7 +262,8 @@ def phase_snapshot_options(base: str, edits: list) -> dict[str, Any]:
     return snapshot_options(opt)
 
 
-def preflight(text: str, library: RecipeLibrary) -> dict[str, Any]:
+def preflight(text: str, library: RecipeLibrary, *,
+              archive_credentials: dict[str, tuple[bytes, str | None]] | None = None) -> dict[str, Any]:
     issues = []
     summary = {"name":None, "task":None, "architecture":None, "scale":None}
 
@@ -433,14 +488,15 @@ def preflight(text: str, library: RecipeLibrary) -> dict[str, Any]:
                             key = "lq_size" if ds.get("lq_size") else "gt_size"
                             issue("datasets.train." + key, f"The selected LQ image {example['path']} is {example['width']}×{example['height']}. It cannot supply the requested {patch}×{patch} LQ crop.")
         if (kind in ("realesrgandataset","videoclipdataset","pairedimagedataset","realesrganpaireddataset","pairedvideodataset","imagemaskdataset")
-                and not ds.get("dataroot_gt") and opt.datasets["train"].io_backend.get("type") != "zip"):
+                and not ds.get("dataroot_gt") and opt.datasets["train"].io_backend.get("type") not in ARCHIVE_BACKENDS):
             issue("datasets.train.dataroot_gt", "Select a ground-truth data root.")
-        if kind in ("pairedimagedataset", "imagemaskdataset"):
+        paired_archive = kind == "pairedimagedataset" and opt.datasets["train"].io_backend.get("type") in ("zip", "secure_archive")
+        if kind in ("pairedimagedataset", "imagemaskdataset") and not paired_archive:
             lq_roots, gt_roots = ds.get("dataroot_lq"), ds.get("dataroot_gt")
             if isinstance(lq_roots,list) and isinstance(gt_roots,list) and len(lq_roots) != len(gt_roots):
                 issue("datasets.train.dataroot_lq", "Select one low-quality root for each ground-truth root.")
-        if kind in ("pairedimagedataset","imagemaskdataset") and not ds.get("dataroot_lq"):
-            issue("datasets.train.dataroot_lq", "Select the low-quality image data root.")
+            if not lq_roots:
+                issue("datasets.train.dataroot_lq", "Select the low-quality image data root.")
         if config.get("dvd_prob",0) > 0 and (config["scale"] != 2 or kind != "realesrgandataset"):
             issue("dvd_prob", "Aligned DVD degradation requires a 2× on-the-fly still-image dataset.")
     if opt.val is not None and opt.val.save_best is not None:
@@ -491,14 +547,25 @@ def preflight(text: str, library: RecipeLibrary) -> dict[str, Any]:
         if not names:
             issue("datasets", "Validation is enabled. Add a val split or disable validation.")
     zip_splits = set()
+    matched_credentials: set[str] = set()
     for phase, dataset in opt.datasets.items():
-        if dataset.io_backend.get("type") != "zip" or (
+        if dataset.io_backend.get("type") not in ARCHIVE_BACKENDS or (
             phase.split("_", 1)[0] == "val" and not validation_enabled
         ):
             continue
+        if dataset.io_backend.get("type") == "secure_archive":
+            from trainner_data.zip_images import validate_private_recipe
+            try:
+                validate_private_recipe(opt, phase)
+            except ZipConfigError as exc:
+                issue(f"datasets.{phase}.{exc.path}", str(exc))
         zip_splits.add(phase)
-        for field, message in _zip_dataset_issues(dataset, library.root):
+        for field, message in _zip_dataset_issues(dataset, library.root, archive_credentials, matched_credentials):
             issue(f"datasets.{phase}.{field}", message)
+            if isinstance(message, ArchiveLocked):
+                issues[-1].update(code="archiveLocked", archiveVersion=message.version)
+    if archive_credentials and archive_credentials.keys() - matched_credentials:
+        issue("datasets.train.dataroot_gt", "The selected archive changed. Check the recipe and start again.")
     rdual = str(summary["architecture"]).lower() == "rdual"
     indexed_train = isinstance(ds, dict) and str(ds.get("type", "")).lower() == "videoclipdataset"
     if indexed_train and ds.get("dataroot_gt"):

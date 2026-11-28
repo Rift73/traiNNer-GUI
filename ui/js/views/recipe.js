@@ -9,7 +9,7 @@ import { recipe } from '../state/recipe.js';
 import { catalog } from '../state/catalog.js';
 import { NO_SCALE_TASKS } from '../state/data.js';
 import { badge, confirmDialog, countIssues, notice, toast } from '../ui.js';
-import { addToQueue, saveRecipe, startTraining } from '../actions.js';
+import { addToQueue, lockedStartArchives, saveRecipe, startTraining } from '../actions.js';
 import { resumeFacts } from '../recipe/resume.js';
 
 const LAYOUTS = [
@@ -201,15 +201,17 @@ export function mount(el) {
 
     // The last verdict stays up while a re-check runs; a small spinner beside it says it is being refreshed.
     const checking = s.check !== 'done' || s.pending > 0;
+    const needsPassword = lockedStartArchives(s).length > 0;
     let verdict;
     if (s.check === 'failed') verdict = badge('Check could not run', 'err');
     else if (!s.hasResult) verdict = badge('Checking');
+    else if (needsPassword) verdict = badge('Password at start');
     else if (errors || !s.ok) verdict = badge(fmt.plural(errors, 'error'), 'err');
     else verdict = badge('Passed check', 'ok');
     const busy = checking && s.check !== 'failed' ? h('span', { class: 'spinner', role: 'img', 'aria-label': 'Checking', title: 'Checking' }) : null;
 
     const layout = body?.dataset.layout ?? 'split';
-    const canStart = s.check === 'done' && s.ok && errors === 0 && s.pending === 0;
+    const canStart = s.check === 'done' && ((s.ok && errors === 0) || needsPassword) && s.pending === 0;
 
     setChildren(
       barEl,
@@ -302,7 +304,7 @@ export function mount(el) {
   const barSignature = () => {
     const s = recipe.get();
     const { errors, warnings } = countIssues(s.issues);
-    return JSON.stringify([s.summary, s.name, s.baseLabel, s.path, s.check, s.hasResult, s.ok, errors, warnings, s.pending > 0, s.saving, recipe.isDirty(), s.savedYaml === null, catalog.get().phase]);
+    return JSON.stringify([s.summary, s.name, s.baseLabel, s.path, s.check, s.hasResult, s.ok, lockedStartArchives(s).length, errors, warnings, s.pending > 0, s.saving, recipe.isDirty(), s.savedYaml === null, catalog.get().phase]);
   };
 
   function sync() {

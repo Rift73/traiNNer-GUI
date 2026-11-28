@@ -16,7 +16,7 @@ from typing import Any
 import msgspec
 from trainner_config.metrics import metric_direction
 
-from .validation_images import sample_id
+from .validation_images import sample_id, source_roots
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS capture (
@@ -91,7 +91,7 @@ class ValidationRecords:
         self.step = step
         self.source_kind = source_kind
         self.inference = _json(inference)
-        self.roots = tuple(Path(p).absolute() for p in (getattr(dataset,"dataroot_"+source_kind) or ()))
+        self.roots = source_roots(dataset, source_kind)
         self.samples: list[Sample] = []
         self.tensor_sample_indices: list[int] = []
         fields = msgspec.to_builtins(dataset)
@@ -130,6 +130,8 @@ class ValidationRecords:
             raise ValueError("Per-image reports require validation batches with one image.")
         path, target = os.fspath(lq[0]), os.fspath(gt[0]) if gt else None
         def identity(image_path: str, db_field: str):
+            if archive := batch.get("paired_zip"):
+                return [archive[0], batch["paired_zip_version"][0], image_path]
             storage = batch.get(db_field)
             if storage:
                 stamp = _source(os.path.join(storage[0], "data.mdb"))

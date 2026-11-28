@@ -326,7 +326,7 @@ fi
 phase="installing Ubuntu build and media packages"
 packages=(python3.12 python3.12-venv python3.12-dev ca-certificates build-essential
     clang make pkg-config cmake ninja-build ffmpeg libgl1 libgdk-pixbuf-2.0-dev
-    libglib2.0-dev libtiff-dev libwebp-dev libpng-dev)
+    libkeyutils1 libglib2.0-dev libtiff-dev libwebp-dev libpng-dev)
 missing=()
 for package in "${packages[@]}"; do
     if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) != installed ]]; then

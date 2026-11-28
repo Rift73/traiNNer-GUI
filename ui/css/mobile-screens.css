@@ -152,6 +152,11 @@
   background: var(--panel);
 }
 
+:root[data-part="run"] .runs__part > .tabs {
+  --tab-overlap: 0;
+  top: calc(var(--reclaimed-bar, 0px) * (1 - var(--run-collapse)) - var(--control-h) * var(--run-collapse));
+}
+
 /* At least a screen tall under the tabs, so the tabs can always be brought to the top edge, also while a
    tab's content is still loading. */
 .runs__panels {
@@ -248,6 +253,16 @@
 .chart__legend-item,
 .chart__legend-label {
   min-height: var(--control-sm);
+}
+
+.evaluation__chart .chart__legend-label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  row-gap: 0;
+}
+
+.evaluation__chart .chart__legend-value {
+  grid-column: 2;
 }
 
 .chart__tip {
@@ -366,8 +381,7 @@ ol.runs__prov-list > li + li {
   color: var(--ink-3);
 }
 
-/* Validation: the run's tabs are what stays at the top; the Images / Scores switch scrolls with its
-   content. One sample: its two pickers side by side, then a stage nearly as tall as the screen. */
+/* Validation: the Images / Scores switch scrolls with the page. */
 .val__viewbar {
   position: static;
 }
@@ -390,7 +404,9 @@ ol.runs__prov-list > li + li {
 }
 
 .validation__stage {
-  height: clamp(300px, calc(var(--view-h, 100dvh) - 60px), 760px);
+  --single-stage-height: clamp(300px, calc(var(--view-h, 100dvh) - var(--reclaimed-bar, 0px) - 60px), 760px);
+  /* Double the space between the toolbar and readout, which each appear only once. */
+  height: calc(2 * var(--single-stage-height) - var(--compare-controls-height, 0px));
 }
 
 /* ───────── the comparison stage ───────── */

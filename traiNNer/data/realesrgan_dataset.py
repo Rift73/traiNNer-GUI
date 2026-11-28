@@ -11,7 +11,7 @@ from multiprocessing.util import Finalize
 import numpy as np
 import pyvips
 import torch
-from trainner_config.options import OTF_IMAGE_BACKENDS
+from trainner_config.options import ARCHIVE_BACKENDS, OTF_IMAGE_BACKENDS
 from trainner_data.lmdb import PairedLmdbReader
 from trainner_data.manifests import lmdb_keys, manifest_filename
 from trainner_data.zip_images import ZipImageReader
@@ -325,14 +325,15 @@ class RealESRGANDataset(BaseDataset):
                 raise ValueError("NeoSR OTF geometry requires positive GT patch size and scale.")
             side = opt.gt_size + 32 if opt.otf_canvas == "neosr_tight" else max(512, opt.gt_size)
             self.neosr_canvas_size = ((side + opt.scale - 1) // opt.scale) * opt.scale
-        self.zip_reader: ZipImageReader | None = None
+        self.secure_archive = opt.io_backend.get("type") == "secure_archive"
+        self.zip_reader = None
         self.lmdb: PairedLmdbReader | None = None
         self.storage: list[str] = []
         backend = opt.io_backend["type"]
         if backend not in OTF_IMAGE_BACKENDS:
             raise ValueError(f"Unsupported OTF image storage {backend!r}.")
         self.gt_folders = opt.dataroot_gt
-        if backend == "zip":
+        if backend in ARCHIVE_BACKENDS:
             from trainner_data.zip_images import validate_zip_dataset
 
             self.gt_folders = validate_zip_dataset(opt)
@@ -372,8 +373,13 @@ class RealESRGANDataset(BaseDataset):
                     manifest_filename(line) for line in fin if line.strip()
                 ]
 
-        if backend == "zip":
-            self.zip_reader = ZipImageReader(self.gt_folders, manifest_paths)
+        if backend in ARCHIVE_BACKENDS:
+            if backend == "zip":
+                self.zip_reader = ZipImageReader(self.gt_folders, manifest_paths)
+            else:
+                from trainner_data.stored_archives import StoredImageReader
+
+                self.zip_reader = StoredImageReader(self.gt_folders, manifest_paths, self.secure_archive)
             self.paths = self.zip_reader.paths
             self.storage = self.zip_reader.storage
             # The libvips limit is process-wide. Mixed roots keep the native default.
@@ -471,15 +477,17 @@ class RealESRGANDataset(BaseDataset):
         gt_db = None
         if self.zip_reader is not None:
             archive, name = self.storage[index], gt_path
-            gt_path = f"{archive}!/{name}"
+            gt_path = f"archive-sample-{index}" if self.secure_archive else f"{archive}!/{name}"
             if zip_bytes is None:
                 if self._zip_on_drvfs and torch.utils.data.get_worker_info() is not None:
                     _configure_windows_reader_worker()
                 zip_bytes = self.zip_reader.read(index)
             try:
-                vips_img_gt = vipsimfrombuffer(zip_bytes)
+                vips_img_gt = vipsimfrombuffer(zip_bytes, memory=self.secure_archive)
             except pyvips.Error as exc:
-                raise ValueError(f"Could not decode ZIP image {gt_path}: {exc}") from exc
+                if self.secure_archive:
+                    raise ValueError(f"Could not decode encrypted image {gt_path}.") from None
+                raise ValueError(f"Could not decode archive image {gt_path}: {exc}") from exc
         elif self.lmdb is None:
             vips_img_gt = vipsimfrompath(gt_path) if source is None else source
         else:

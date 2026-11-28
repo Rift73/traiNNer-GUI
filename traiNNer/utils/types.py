@@ -22,6 +22,8 @@ class DataFeed(TypedDict):
     targets: NotRequired[Tensor]
     row: NotRequired[int | Tensor]
     context_paths: NotRequired[list[str]]
+    paired_zip: NotRequired[str]
+    paired_zip_version: NotRequired[str]
     lq_encoded: NotRequired[bytes]
     lq_db: NotRequired[str]
     lq_key: NotRequired[str]

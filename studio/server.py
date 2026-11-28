@@ -9,7 +9,7 @@ import mimetypes
 import os
 import re
 import shutil
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from functools import cached_property, partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +46,28 @@ def phone_qr_png(url: str) -> bytes:
     return png.tobytes()
 
 
+def launch_credentials(body):
+    entries = required(body, "archives", list)
+    credentials = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Provide a password for each locked archive.")
+        version = required(entry, "version")
+        if not re.fullmatch(r"[0-9a-f]{64}", version) or version in credentials:
+            raise ValueError("Select each locked archive once.")
+        password = required(entry, "password").encode("utf-8")
+        entry.pop("password")
+        if not 0 < len(password) <= 1024 or b"\x00" in password:
+            raise ValueError("Use a password of 1 to 1024 UTF-8 bytes without a NUL character.")
+        digest = entry.get("sha256")
+        if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"(?:[a-fA-F0-9]{64})?", digest)):
+            raise ValueError("Enter a 64-digit SHA-256 digest.")
+        credentials[version] = (password, digest or None)
+    if not credentials:
+        raise ValueError("Provide a password for the locked archive.")
+    return credentials
+
+
 def required(obj, key, kind=str):
     val = obj.get(key)
     if not isinstance(val, kind):
@@ -60,6 +82,7 @@ class Services:
         self.root = root.resolve()
         self.library = RecipeLibrary(self.root, self.state, project=self.workspace.project)
         self.ui = self.root / "ui"
+        self.archive_session = False
         self.queue_wake = None
         from .vram_test import VramTest
         self.vram_test = VramTest(self)
@@ -126,6 +149,7 @@ class Services:
 
     def status(self):
         info = {"name":"traiNNer-GUI", "version":1, "trainerRoot":str(self.root),"stateDir":str(self.state)}
+        info["secureArchiveUnlock"] = self.archive_session
         if self.workspace.project is not None:
             info.update(self.workspace.project.status())
         return info
@@ -319,6 +343,27 @@ class Services:
             return self._post(route, body)
 
     def _post(self, route, body):
+        if route in ("/api/archives/unlock", "/api/archives/forget"):
+            from trainner_data import archive_keys
+            from trainner_data.stored_archives import check_archive, stored_stat
+            from .paths import artifact_version, local_path
+
+            if not self.archive_session:
+                raise ValueError("Secure archive storage requires a private Linux keyring.")
+            path = str(local_path(required(body, "path"), self.root))
+            version = artifact_version(stored_stat(path, True))
+            if route.endswith("/forget"):
+                archive_keys.forget(version)
+            else:
+                password = required(body, "password").encode("utf-8")
+                digest = body.get("sha256")
+                if digest and (not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
+                    raise ValueError("Enter a 64-digit SHA-256 digest.")
+                verified = check_archive(path, password, sha256=digest)
+                if verified != version:
+                    raise ValueError("The archive changed while unlocking.")
+                archive_keys.remember(version, password)
+            return {"ok": True}
         if route == PHONE_ACCESS_ROUTE:
             from . import tailnet
 
@@ -438,7 +483,14 @@ class Services:
         if route == "/api/data/scan":
             from .data import scan_request
             return scan_request(body)
-        if route == "/api/runs":
+        if route in ("/api/runs", "/api/archives/start"):
+            from trainner_data.archive_keys import for_this_launch
+
+            credentials = None
+            if route == "/api/archives/start":
+                if not self.archive_session:
+                    raise ValueError("This host cannot securely store archive passwords.")
+                credentials = launch_credentials(body)
             text = required(body,"yaml")
             condition = body.get("inputPrecondition")
             request_id = body.get("requestId")
@@ -446,11 +498,13 @@ class Services:
                 previous = self.runs.prepared_start_retry(text, request_id, input_precondition=condition)
                 if previous is not None:
                     return previous
-            check = preflight(text,self.library)
+            check = preflight(text, self.library, archive_credentials=credentials)
             if not check["ok"]:
                 raise RecipeRejected(check["issues"])
-            return self.runs.start(launch_text(text, check["config"], self.root), request_id,
-                                   input_precondition=condition)
+            grant = for_this_launch({v: p for v, (p, _) in credentials.items()}) if credentials else nullcontext()
+            with grant:
+                return self.runs.start(launch_text(text, check["config"], self.root), request_id,
+                                       input_precondition=condition)
         if route == "/api/runs/checkpoint":
             previous = body.get("previousRequestId")
             if previous is not None and not isinstance(previous, str):
@@ -568,7 +622,7 @@ class Handler(BaseHTTPRequestHandler):
         route = unquote(request.path)
         self._cache_control = (
             "no-store"
-            if is_phone_access_route(route) or _RUN_PROGRESS_ROUTE.fullmatch(route)
+            if is_phone_access_route(route) or route.startswith("/api/archives/") or _RUN_PROGRESS_ROUTE.fullmatch(route)
             else "no-cache"
         )
         self._authorize()
@@ -579,8 +633,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 self._json({"error":"Use application/json."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                 return
+            if route in ("/api/archives/unlock", "/api/archives/start") and not self.services.archive_session:
+                self.close_connection = True
+                self._json({"error": "This host cannot securely store archive passwords."}, HTTPStatus.SERVICE_UNAVAILABLE)
+                return
             length = int(self.headers.get("Content-Length", "-1"))
             limit = 4 * MAX_BODY if route == "/api/reproduction/prepare" else MAX_BODY
+            if route in ("/api/archives/unlock", "/api/archives/forget"):
+                limit = 16 * 1024
             if length < 0 or length > limit:
                 self._json({"error":"Invalid or excessive request length."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 return
@@ -683,6 +743,12 @@ def serve(root: Path, state: Path, port: int, desktop_fd: int | None = None) -> 
             if managed:
                 remember_state_base(state.expanduser().resolve())
             services = Services(root, state)
+            from trainner_data.archive_keys import private_store
+            try:
+                private_store()
+                services.archive_session = True
+            except (OSError, ValueError) as exc:
+                LOG.warning("Secure archive unlock unavailable: %s", exc)
             root, state = services.root, services.state
             service.enter_context(exclusive_service(state))
             handler = partial(Handler, services=services)

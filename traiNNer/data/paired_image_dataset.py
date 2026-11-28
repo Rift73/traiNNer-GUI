@@ -1,7 +1,7 @@
 import random
 from collections import OrderedDict
 from os import path as osp
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyvips
@@ -25,6 +25,12 @@ from traiNNer.utils.img_util import img2rgb, vipsimfrombuffer, vipsimfrompath
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
+from trainner_data.manifests import manifest_filename
+from trainner_data.zip_images import ZipImageReader, validate_zip_dataset
+
+
+if TYPE_CHECKING:
+    from trainner_data.stored_archives import StoredImageReader
 
 
 @DATASET_REGISTRY.register()
@@ -33,12 +39,14 @@ class PairedImageDataset(BaseDataset):
 
     Read LQ (Low Quality, e.g. LR (Low Resolution), blurry, noisy, etc) and GT image pairs.
 
-    There are three modes:
+    Storage modes:
 
     1. **lmdb**: Use lmdb files. If opt['io_backend'] == lmdb.
     2. **meta_info_file**: Use meta information file to generate paths. \
         If opt['io_backend'] != lmdb and opt['meta_info_file'] is not None.
-    3. **folder**: Scan folders to generate paths. The rest.
+    3. **folder**: Scan the GT and LQ directories.
+    4. **zip**, **secure_archive**: Discover both quality folders in one archive.
+       Encrypted Store archives are read in memory for training.
 
     Args:
         opt (dict): Config for train datasets. It contains the following keys:
@@ -60,7 +68,10 @@ class PairedImageDataset(BaseDataset):
         # file client (io backend)
         self.lmdb: PairedLmdbReader | None = None
         self.io_backend_opt = opt.io_backend
-        if self.io_backend_opt["type"] not in ("disk", "lmdb"):
+        backend = self.io_backend_opt["type"]
+        self.secure_archive = backend == "secure_archive"
+        self.zip_reader: ZipImageReader | StoredImageReader | None = None
+        if backend not in ("disk", "lmdb", "zip", "secure_archive"):
             raise ValueError(f"Unsupported paired image storage {self.io_backend_opt['type']!r}.")
         self._decoded: OrderedDict[str, tuple[pyvips.Image, int]] = OrderedDict()
         self._decoded_bytes = 0
@@ -76,6 +87,29 @@ class PairedImageDataset(BaseDataset):
         if self.color is not None:
             check_luma_normalization(opt)
 
+        self.filename_tmpl = opt.filename_tmpl
+        if backend in ("zip", "secure_archive"):
+            if self.secure_archive and opt.phase != "train":
+                raise ValueError("Encrypted archives are supported for the training split.")
+            roots = validate_zip_dataset(opt)
+            manifest = None
+            if opt.meta_info is not None:
+                with open(opt.meta_info, encoding="utf-8") as stream:
+                    manifest = [manifest_filename(line) for line in stream if line.strip()]
+            if self.secure_archive:
+                from trainner_data.stored_archives import StoredImageReader
+
+                self.zip_reader = StoredImageReader(roots, manifest, secure=True, paired_template=self.filename_tmpl)
+            else:
+                self.zip_reader = ZipImageReader(roots, manifest, paired_template=self.filename_tmpl)
+            self.archive = self.zip_reader.storage[0]
+            members = self.zip_reader.paths
+            self.paths = [
+                {"gt_path": osp.join(self.archive, members[i]), "lq_path": osp.join(self.archive, members[i + 1])}
+                for i in range(0, len(members), 2)
+            ]
+            return
+
         assert isinstance(opt.dataroot_lq, list), (
             f"dataroot_lq must be defined for dataset {opt.name}"
         )
@@ -83,7 +117,6 @@ class PairedImageDataset(BaseDataset):
             f"dataroot_gt must be defined for dataset {opt.name}"
         )
 
-        self.filename_tmpl = opt.filename_tmpl
         self.gt_folder, self.lq_folder = opt.dataroot_gt, opt.dataroot_lq
 
         if self.io_backend_opt["type"] == "lmdb":
@@ -107,15 +140,26 @@ class PairedImageDataset(BaseDataset):
         # libvips images belong to the worker that decoded them.
         return {**vars(self), "_decoded": OrderedDict(), "_decoded_bytes": 0}
 
-    def _read_image(self, path: str) -> pyvips.Image:
-        if not self.opt.decoded_cache_mib or self.opt.phase != "train":
-            return vipsimfrompath(path)
-        cached = self._decoded.get(path)
+    def _read_image(self, path: str, member: int) -> pyvips.Image:
+        if self.secure_archive:
+            assert self.zip_reader is not None
+            try:
+                return vipsimfrombuffer(self.zip_reader.read(member), memory=True)
+            except pyvips.Error:
+                raise ValueError("Could not decode an encrypted paired image.") from None
+
+        cache_enabled = self.opt.decoded_cache_mib and self.opt.phase == "train"
+        cached = self._decoded.get(path) if cache_enabled else None
         if cached is not None:
             self._decoded.move_to_end(path)
             return cached[0]
 
-        image = vipsimfrompath(path)
+        if self.zip_reader is None:
+            image = vipsimfrompath(path)
+        else:
+            image = vipsimfrombuffer(self.zip_reader.read(member))
+        if not cache_enabled:
+            return image
         limit = self.opt.decoded_cache_mib * 2**20
         size = (
             int(image.width)
@@ -162,8 +206,8 @@ class PairedImageDataset(BaseDataset):
         gt_path, lq_path = pair["gt_path"], pair["lq_path"]
         encoded_lq = None
         if self.lmdb is None:
-            vips_img_gt = self._read_image(gt_path)
-            vips_img_lq = self._read_image(lq_path)
+            vips_img_gt = self._read_image(gt_path, 2 * index)
+            vips_img_lq = self._read_image(lq_path, 2 * index + 1)
         else:
             encoded_lq = self.lmdb.read(pair["lq_db"], lq_path)
             vips_img_lq = vipsimfrombuffer(encoded_lq)
@@ -234,6 +278,9 @@ class PairedImageDataset(BaseDataset):
             "gt_path": gt_path,
         }
 
+        if self.zip_reader is not None and self.opt.phase != "train":
+            result["paired_zip"] = self.archive
+            result["paired_zip_version"] = self.zip_reader.archive_version(self.archive)
         if encoded_lq is not None and self.opt.phase != "train":
             result.update(lq_encoded=encoded_lq, lq_db=pair["lq_db"], gt_db=pair["gt_db"])
             if self.opt.phase != "train":

@@ -2,7 +2,7 @@
 
 import { h, fmt } from './dom.js';
 import { api, newRequestId } from './api.js';
-import { recipe } from './state/recipe.js';
+import { recipe, getAt, parsePath } from './state/recipe.js';
 import { runs } from './state/runs.js';
 import { queue } from './state/queue.js';
 import { data, AUDIT_TASKS, NO_SCALE_TASKS } from './state/data.js';
@@ -137,6 +137,56 @@ function reviewBlock(s) {
   return rows.length ? h('dl', { class: 'kv' }, rows) : null;
 }
 
+/** Passwords can be supplied at launch once all other recipe errors are resolved. */
+export function lockedStartArchives(s) {
+  const errors = s.issues.filter((issue) => issue.level === 'error');
+  if (errors.some((issue) => issue.code !== 'archiveLocked')) return [];
+  const paths = new Map();
+  for (const issue of errors) {
+    paths.set(issue.archiveVersion, getAt(s.config, parsePath(issue.path)));
+  }
+  return Array.from(paths, ([version, path]) => ({ version, path }));
+}
+
+async function confirmStart(name, review, archives) {
+  const title = `Start training ${name}?`;
+  if (!archives.length) {
+    return await confirmDialog({ title, body: review, confirmLabel: 'Start training' }) ? [] : null;
+  }
+  if (!window.isSecureContext) {
+    toast('Open the GUI on localhost or over HTTPS to enter an archive password.', { kind: 'err' });
+    return null;
+  }
+  if (!(await api.status()).secureArchiveUnlock) {
+    toast('This host cannot securely store archive passwords.', { kind: 'err' });
+    return null;
+  }
+  const form = h('form', { class: 'stack' }, review, h('p', null, 'Archive access lasts for this run.'));
+  const fields = archives.map(({ version, path }) => {
+    const password = h('input', { type: 'password', class: 'input', required: true, autocomplete: 'off' });
+    const digest = h('input', { class: 'input', pattern: '[0-9a-fA-F]{64}', maxlength: 64, spellcheck: 'false' });
+    form.append(h('fieldset', { class: 'field' }, h('legend', null, path),
+      h('label', null, 'Password', password), h('label', null, 'Trusted SHA-256 (optional)', digest)));
+    return { version, password, digest };
+  });
+  const { close, closed } = openDialog({ title, body: form });
+  form.append(h('div', { class: 'row' },
+    h('button', { type: 'button', class: 'btn', onclick: () => close() }, 'Cancel'),
+    h('button', { type: 'submit', class: 'btn btn--primary' }, 'Start training')));
+  let entries = null;
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    entries = fields.map(({ version, password, digest }) => ({ version, password: password.value, sha256: digest.value.trim() }));
+    close(true);
+  });
+  fields[0].password.focus();
+  try {
+    return await closed ? entries : null;
+  } finally {
+    for (const { password } of fields) password.value = '';
+  }
+}
+
 /**
  * Start training now with the open recipe. Errors block; warnings ask first.
  * @returns {Promise<boolean>} true when a run was started
@@ -145,7 +195,8 @@ export async function startTraining() {
   const s = checkedRecipe('starting training');
   if (!s) return false;
   const { errors, warnings } = countIssues(s.issues);
-  if (!s.ok || errors > 0) {
+  const archives = lockedStartArchives(s);
+  if ((!s.ok || errors > 0) && !archives.length) {
     toast(`Fix the ${errors === 1 ? 'error' : `${errors} errors`} in the recipe before starting training.`, {
       kind: 'err',
       action: { label: 'Show errors', run: () => go('#/recipe') },
@@ -163,16 +214,19 @@ export async function startTraining() {
     warnings > 0 ? h('p', null, `The check reported ${warnings === 1 ? '1 warning' : `${warnings} warnings`}:`) : null,
     warnings > 0 ? issueList(warningItems) : null,
   );
-  const confirmed = await confirmDialog({ title: `Start training ${name}?`, body, confirmLabel: 'Start training' });
-  if (!confirmed) return false;
 
   // One id for this confirmed start: if the answer is lost and the person tries again from the toast,
   // the service returns the run it already started instead of starting a second one.
   const requestId = newRequestId();
   const yaml = s.yaml;
-  const attempt = async () => {
+  const attempt = async (retry = false) => {
     try {
-      const run = await runs.start(yaml, requestId);
+      const entries = retry && !archives.length ? [] : await confirmStart(name, body, archives);
+      if (!entries) return false;
+      const pending = runs.start(yaml, requestId, entries);
+      // Fetch serializes synchronously. A retry asks again using the same request ID.
+      entries.length = 0;
+      const run = await pending;
       // The service records the run even when the trainer ends at once (it could not be launched): the
       // answer then already says failed, and "started" would be untrue. The run's page has the reason.
       if (run?.status === 'failed') {
@@ -198,7 +252,7 @@ export async function startTraining() {
       } else if (error.offline) {
         toast('Training may not have started: the trainer service did not answer.', {
           kind: 'err',
-          action: { label: 'Try again', run: attempt },
+          action: { label: 'Try again', run: () => attempt(true) },
         });
       } else {
         toast(`Training did not start: ${error.message}`, { kind: 'err' });

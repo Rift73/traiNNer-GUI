@@ -414,9 +414,9 @@ def vipsimfrompath(path: str | os.PathLike[str]) -> pyvips.Image:
     return vipsimfromprefetched(filename, read_drvfs_image_bytes(filename))
 
 
-def vipsimfrombuffer(encoded: bytes) -> pyvips.Image:
+def vipsimfrombuffer(encoded: bytes, *, memory: bool = False) -> pyvips.Image:
     """Decode an encoded file record with the same ICC handling as disk images."""
-    img = pyvips.Image.new_from_buffer(encoded, "", access="sequential", fail=True)
+    img = pyvips.Image.new_from_buffer(encoded, "", access="sequential", fail=True, memory=memory)
     return _vips_to_srgb(img)
 
 

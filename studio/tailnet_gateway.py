@@ -259,7 +259,9 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 if self.command != "HEAD":
                     self.wfile.write(data)
                 return
-            with self.upstream.connect() as connection:
+            # Unlock can verify the entire encrypted archive on the training PC.
+            timeout = 4 * 60 * 60 if self.command == "POST" and route in ("/api/archives/unlock", "/api/archives/start") else _UPSTREAM_TIMEOUT
+            with self.upstream.connect(timeout=timeout) as connection:
                 self._send_request(connection, target, length)
                 with connection.getresponse() as response:
                     self._relay(response)

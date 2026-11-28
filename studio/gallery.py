@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
 
-from .data import preview, preview_lmdb
+from .data import preview, preview_bytes, preview_lmdb
 from .paths import artifact_version
 
 _FILE = "validation-images.sqlite3"
@@ -247,7 +247,12 @@ def _recorded_source(root: Path, query: dict):
     source = json.loads(record[0]).get(role) if record else None
     if not source:
         raise FileNotFoundError("The selected validation source was not recorded.")
-    storage = Path(source["database"]) / "data.mdb" if "database" in source else Path(source["path"])
+    if "archive" in source:
+        storage = Path(source["archive"])
+    elif "database" in source:
+        storage = Path(source["database"]) / "data.mdb"
+    else:
+        storage = Path(source["path"])
     info = storage.stat()
     version = artifact_version(info)
     if (info.st_size != source["size"] or str(info.st_mtime_ns) != source["mtimeNs"]
@@ -259,6 +264,17 @@ def _recorded_source(root: Path, query: dict):
 def source_preview(root: Path, query: dict):
     source, storage, version = _recorded_source(root, query)
     size = int(query.get("maxSize",1536))
+    if "archive" in source:
+        from zipfile import ZipFile
+
+        with storage.open("rb") as stream:
+            if artifact_version(os.fstat(stream.fileno())) != version:
+                raise FileExistsError("The ZIP changed after validation.")
+            with ZipFile(stream) as archive:
+                encoded = archive.read(source["member"])
+            if artifact_version(os.fstat(stream.fileno())) != version:
+                raise FileExistsError("The ZIP changed while reading the image.")
+        return preview_bytes(encoded, size)
     if "database" not in source:
         return preview(storage, size, version=version)
     result = preview_lmdb(source["database"], source["key"], size)

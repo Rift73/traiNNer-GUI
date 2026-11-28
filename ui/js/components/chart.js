@@ -617,7 +617,12 @@ export function createChart(host, { title = 'Chart', height = HEIGHT, scaleToggl
       if (v < xMin - 1e-9 || v > xMax + 1e-9) return;
       const x = Math.round(sx(v)) + 0.5;
       g.appendChild(svg('line', { class: 'chart__grid', x1: x, x2: x, y1: PAD.top, y2: PAD.top + plotH }));
-      const label = svg('text', { class: 'chart__tick', x, y: PAD.top + plotH + 16, 'text-anchor': 'middle' });
+      // A precise iteration number can be wider than the gutter beside the final grid line.
+      const nearRightEdge = width - x < 2 * PAD.right;
+      const label = svg('text', {
+        class: 'chart__tick', x: nearRightEdge ? x + PAD.right / 2 : x, y: PAD.top + plotH + 16,
+        'text-anchor': nearRightEdge ? 'end' : 'middle',
+      });
       label.textContent = xt.labels[i];
       g.appendChild(label);
     });

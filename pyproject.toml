@@ -16,6 +16,7 @@ dependencies = [
 "pyvips>=2.2.3",
 "pyvips-binary>=8.16.0",
 "pyyaml",
+"pybit7z>=1.3.0",
 "requests",
 "rich",
 "safetensors",

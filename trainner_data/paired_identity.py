@@ -54,7 +54,7 @@ class PairedReplaySettings(TypedDict):
 class PairedTrainingIdentity(TypedDict):
     version: Literal[1]
     provider: Literal["pairedimagedataset"]
-    storage: Literal["folder", "meta_info", "lmdb"]
+    storage: Literal["folder", "meta_info", "lmdb", "zip", "secure_archive"]
     pairs: int
     selection_sha256: str
     source_metadata_sha256: str
@@ -82,7 +82,7 @@ def paired_replay_settings(
             "datasets.train.type",
         )
     backend = opt.io_backend.get("type")
-    if backend not in ("disk", "lmdb") or (
+    if backend not in ("disk", "lmdb", "zip", "secure_archive") or (
         backend == "lmdb"
         and (
             opt.io_backend.get("subdir", True) is not True
@@ -90,7 +90,7 @@ def paired_replay_settings(
         )
     ):
         raise PairedTrainingIdentityError(
-            "Paired replay requires disk or read-only LMDB directory storage.",
+            "Paired replay requires a supported paired archive, disk, or read-only LMDB directory storage.",
             "datasets.train.io_backend",
         )
 
@@ -347,8 +347,16 @@ def capture_paired_training_identity(
             "The paired loader selected no training pairs."
         )
     cwd = os.getcwdb()
-    storage: Literal["folder", "meta_info", "lmdb"]
-    if dataset.lmdb is not None:
+    storage: Literal["folder", "meta_info", "lmdb", "zip", "secure_archive"]
+    if dataset.zip_reader is not None:
+        storage = "secure_archive" if dataset.secure_archive else "zip"
+        members = hashlib.sha256(b"paired-zip-selection-v1\0")
+        for name in dataset.zip_reader.paths:
+            members.update(name.encode("utf-8") + b"\0")
+        members.update(os.fsencode(dataset.archive))
+        selection = members.hexdigest()
+        metadata = dataset.zip_reader.archive_version(dataset.archive)
+    elif dataset.lmdb is not None:
         storage = "lmdb"
         selection, metadata = _lmdb_identity(rows, cwd)
     else:

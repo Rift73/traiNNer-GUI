@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .recipes import safe_name
+from .run_process import popen_for_recipe
 
 _PREFIX = "TRAINNER_VRAM_RESULT "
 _UPDATES = 20
@@ -50,7 +51,8 @@ class VramTest:
                                TORCHINDUCTOR_CACHE_DIR=str(directory / "inductor"),
                                TRITON_CACHE_DIR=str(directory / "triton"), CUDA_CACHE_PATH=str(directory / "cuda"),
                                TORCH_COMPILE_DEBUG_DIR=str(directory / "compile-debug"), PYTHONDONTWRITEBYTECODE="1")
-                    process = subprocess.Popen(
+                    process = popen_for_recipe(
+                        text,
                         [sys.executable, "-B", "-u", "-m", "studio.vram_test", "-opt", str(options), "--no-auto-recover"],
                         cwd=self.services.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True, pass_fds=(lease,),

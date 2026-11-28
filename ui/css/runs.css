@@ -452,6 +452,7 @@
 
 .chart {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--s2);
   min-width: 0;
 }
@@ -630,6 +631,7 @@
 
 .chart__legend-name {
   color: var(--ink);
+  overflow-wrap: anywhere;
 }
 
 .chart__legend-value {

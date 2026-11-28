@@ -809,8 +809,18 @@ export function createCompare(host, options = {}) {
   });
 
   // Re-fit (in Fit) or re-clamp (zoomed) whenever the stage changes size.
-  const resize = new ResizeObserver(() => layout());
+  const resize = new ResizeObserver((entries) => {
+    if (entries.some(({ target }) => target === bar || target === readout)) {
+      const controlsHeight = bar.getBoundingClientRect().height + readout.getBoundingClientRect().height;
+      host.style.setProperty('--compare-controls-height', `${controlsHeight}px`);
+    }
+    layout();
+  });
   resize.observe(body);
+  if (PHONE && host.classList.contains('validation__stage')) {
+    resize.observe(bar, { box: 'border-box' });
+    resize.observe(readout, { box: 'border-box' });
+  }
 
   render();
 

@@ -22,13 +22,16 @@ import time
 import traceback
 from contextlib import ExitStack
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from threading import Thread
 from typing import Any
 
+from .paths import artifact_version, local_path
 from .recipes import atomic_text
 from .run_checkpoints import stage_import, verify_phase_output
 from .workspace import PROJECT_DIR_ENV, PROJECT_ID_ENV, WindowsProject, require_ext4
+from .yaml_edit import read_recipe
 
 LOG = logging.getLogger(__name__)
 PROGRESS_ENV = "TRAINNER_STUDIO_PROGRESS"
@@ -165,6 +168,21 @@ def invocation(root: Path, run: Path, attempt: Path, seed: int) -> dict[str, Any
     }
 
 
+def popen_for_recipe(recipe_text: str, argv: list[str], **options: Any) -> subprocess.Popen:
+    """Grant archive access to the training split of this launch."""
+    dataset = (read_recipe(recipe_text).get("datasets") or {}).get("train") or {}
+    if (dataset.get("io_backend") or {}).get("type") != "secure_archive":
+        return subprocess.Popen(argv, **options)
+
+    from trainner_data.archive_keys import with_job_keys
+
+    paths = dataset["dataroot_gt"]
+    if isinstance(paths, str):
+        paths = [paths]
+    versions = [artifact_version(local_path(path, Path(options["cwd"])).stat()) for path in paths]
+    return with_job_keys(versions, partial(subprocess.Popen, argv, **options))
+
+
 def launch(
     attempt: Path,
     lease_fd: int,
@@ -179,7 +197,8 @@ def launch(
     for key in command["unsetEnv"]:
         env.pop(key, None)
     with (attempt / "console.log").open("ab") as log:
-        supervisor = subprocess.Popen(
+        supervisor = popen_for_recipe(
+            (attempt / "options.yml").read_text(encoding="utf-8"),
             [
                 command["argv"][0],
                 "-B",

@@ -498,7 +498,7 @@ class RunManager:
                         control=control,
                         state=self.state,
                     )
-                except OSError as error:
+                except (OSError, ValueError) as error:
                     self._check_project(attempt)
                     process.write_record(
                         attempt / "result.json",

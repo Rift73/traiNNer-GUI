@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS image_version (
 
 
 def source_roots(dataset, kind: str) -> tuple[Path, ...]:
+    if kind == "lq" and getattr(dataset, "io_backend", {}).get("type") == "zip" and dataset.type.lower() == "pairedimagedataset":
+        kind = "gt"
     roots = getattr(dataset, "dataroot_" + kind) or ()
     if isinstance(roots, str):
         roots = (roots,)
@@ -136,7 +138,10 @@ def _source(batch, kind: str):
         return None
     path = Path(paths[0]).absolute()
     db = batch.get(kind + "_db")
-    if db:
+    if archive := batch.get("paired_zip"):
+        storage = Path(archive[0])
+        location = {"archive": str(storage), "member": path.relative_to(storage).as_posix()}
+    elif db:
         database = Path(db[0]).absolute()
         observed_keys = batch.get(kind + "_key")
         key = observed_keys[0] if observed_keys else path.relative_to(database).as_posix().removesuffix(".png")
@@ -149,7 +154,10 @@ def _source(batch, kind: str):
         info = storage.stat()
     except (FileNotFoundError, NotADirectoryError):
         return None
-    return {**location, "size":info.st_size, "mtimeNs":str(info.st_mtime_ns), "version":artifact_version(info)}
+    version = artifact_version(info)
+    if archive and version != batch["paired_zip_version"][0]:
+        return None
+    return {**location, "size":info.st_size, "mtimeNs":str(info.st_mtime_ns), "version":version}
 
 
 class ValidationImages:
@@ -159,8 +167,7 @@ class ValidationImages:
         self.root = root.absolute()
         self.dataset = dataset.name
         self.source_kind = source_kind
-        roots = getattr(dataset,"dataroot_"+source_kind) or ()
-        self.roots = tuple(Path(p).absolute() for p in ([roots] if isinstance(roots, str) else roots))
+        self.roots = source_roots(dataset, source_kind)
         self.step = step
         self.rows = []
 

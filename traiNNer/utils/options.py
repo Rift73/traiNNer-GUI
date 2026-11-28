@@ -16,6 +16,7 @@ from yaml import MappingNode
 
 from traiNNer.training_recovery import add_recovery_arguments
 from traiNNer.utils.dist_util import get_dist_info, init_dist, master_only
+from trainner_config.options import ARCHIVE_BACKENDS
 from traiNNer.utils.redux_options import ReduxOptions
 
 try:
@@ -189,7 +190,7 @@ def parse_options(
     for full_phase, dataset in opt.datasets.items():
         # for multiple datasets, e.g., val_1, val_2; test_1, test_2
         phase = full_phase.split("_")[0]
-        if dataset.io_backend.get("type") == "zip":
+        if dataset.io_backend.get("type") in ARCHIVE_BACKENDS:
             from trainner_data.zip_images import ZipConfigError, validate_zip_dataset
 
             if is_train:
@@ -201,6 +202,9 @@ def parse_options(
             if active:
                 try:
                     validate_zip_dataset(dataset)
+                    if dataset.io_backend.get('type') == 'secure_archive':
+                        from trainner_data.zip_images import validate_private_recipe
+                        validate_private_recipe(opt, full_phase)
                 except ZipConfigError as exc:
                     raise ValueError(f"datasets.{full_phase}.{exc.path}: {exc}") from exc
 

@@ -190,6 +190,8 @@ export const api = {
   vramTest: () => get('/api/vram-test'),
   startVramTest: (yaml) => post('/api/vram-test', { yaml }),
   cancelVramTest: (id) => post('/api/vram-test/cancel', { id }),
+  unlockArchive: (path, password, sha256) => post('/api/archives/unlock', { path, password, sha256 }),
+  forgetArchive: (path) => post('/api/archives/forget', { path }),
   freshRecipe: (yaml) => post('/api/recipe/fresh', { yaml }),
   /** => {path, name, yaml, revision} */
   recipe: (path, opts) => get(`/api/recipe${qs({ path })}`, opts),
@@ -305,6 +307,7 @@ export const api = {
    */
   runProgress: (id, opts) => get(`/api/runs/${encodeURIComponent(id)}/progress`, opts),
   /** Starts training now. 422 carries `issues`; 409 means the trainer is occupied by the queue. */
+  startEncryptedRun: (yaml, requestId, archives) => post('/api/archives/start', { yaml, requestId, archives }),
   startRun: (yaml, requestId, opts) => post('/api/runs', compact({ yaml, requestId }), opts),
   forceStopRun: (id, attemptId) => post('/api/runs/force-stop', { id, attemptId }),
   stopRun: (id, opts) => post('/api/runs/stop', { id }, opts),

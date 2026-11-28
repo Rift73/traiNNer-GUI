@@ -17,7 +17,8 @@ ChromaResizeFilter = Annotated[str, Meta(examples=[
 CompressionAlgorithm = Annotated[str, Meta(examples=["jpeg", "webp", "h264", "hevc", "mpeg2", "mpeg4", "vp9"])]
 VideoSampling = Annotated[str, Meta(examples=["444", "422", "420"])]
 BLUR_KERNELS = ("iso", "aniso", "generalized_iso", "generalized_aniso", "plateau_iso", "plateau_aniso")
-OTF_IMAGE_BACKENDS = ("disk", "lmdb", "zip")
+ARCHIVE_BACKENDS = ("zip", "7z", "secure_archive")
+OTF_IMAGE_BACKENDS = ("disk", "lmdb", *ARCHIVE_BACKENDS)
 OTF_DEGRADATIONS = (
     "ntsc", "rainbow", "ghosting", "interlace", "scanline", "lowpass", "overshoot",
     "shift", "subsampling", "dithering", "compress", "hf_noise", "nlmeans",
@@ -48,7 +49,7 @@ class DatasetOptions(StrictStruct):
         Meta(extra_json_schema={"properties": {"type": {
             "type": "string",
             "examples": list(OTF_IMAGE_BACKENDS),
-            "description": "Image storage backend. Use zip with RealESRGANDataset to read one or more archives directly. Put the archive paths in dataroot_gt and leave target_dataroot_gt unset.",
+            "description": "Image storage backend. PairedImageDataset reads one ordinary ZIP or, for training, one AES-256 Store ZIP or 7z with secure_archive. Place HQ/HR/GT and LQ/LR folders at the same depth. Set dataroot_gt to the archive and leave dataroot_lq empty. RealESRGANDataset reads zip, 7z Store, or secure_archive for AES-256 Store ZIP and 7z. Put the archive paths in dataroot_gt and leave target_dataroot_gt unset.",
         }}}),
     ] = field(default_factory=lambda: {"type": "disk"})
     native_paired_crop: Annotated[
@@ -228,7 +229,7 @@ class DatasetOptions(StrictStruct):
     dataroot_gt: Annotated[
         str | list[str] | None,
         Meta(
-            description="Ground-truth sources. Enter one path or a list of paths. For RealESRGANDataset with ZIP storage, select the .zip files themselves, for example /mnt/d/images.zip."
+            description="Ground-truth sources. Enter one path or a list of paths. For archive storage, select the .zip or .7z files themselves."
         ),
     ] = None
     target_dataroot_gt: Annotated[

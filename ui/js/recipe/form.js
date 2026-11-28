@@ -11,7 +11,7 @@ import { recipe, parsePath, getAt } from '../state/recipe.js';
 import { data } from '../state/data.js';
 import { catalog as tasks, folderWords } from '../state/catalog.js';
 import { go } from '../actions.js';
-import { toast, badge, notice, loading, issueList, confirmDialog, promptDialog, countIssues } from '../ui.js';
+import { toast, badge, notice, loading, issueList, confirmDialog, promptDialog, openDialog, countIssues } from '../ui.js';
 import { loadSchema, makeSchema, hasAt, isPlainObject, kindFromValue, variantTags, withServiceOptions } from './schema.js';
 import {
   SECTIONS, SECTION_IDS, sectionById, buildLayout, sectionForPath, otherKeys, orderKeys, issueTarget,
@@ -32,8 +32,53 @@ const NOT_LISTED = 'Not listed for this task';
  * is built; sed is handled there by name; metagan, metagan2 and metagan3 are the MetaGAN family.
  */
 const DISCRIMINATOR_IDS = new Set(['dunet', 'lqd', 'mcd', 'metagan', 'metagan2', 'metagan3', 'sed']);
-/** The one dataset type that reads ZIP archives: the trainer refuses ZIP storage on every other. */
-const ZIP_DATASET = 'RealESRGANDataset';
+const archiveFormats = { zip: ['.zip'], '7z': ['.7z'], secure_archive: ['.7z', '.zip'] };
+
+async function unlockDataset(paths) {
+  if (!paths.length) return toast('Choose a dataset archive first.', { kind: 'err' });
+  if (!window.isSecureContext) return toast('Open the GUI on localhost or over HTTPS to enter an archive password.', { kind: 'err' });
+  try {
+    if (!(await api.status()).secureArchiveUnlock) {
+      return toast('This host cannot securely store archive passwords.', { kind: 'err' });
+    }
+  } catch (error) {
+    return toast(error.message, { kind: 'err' });
+  }
+  const select = h('select', { class: 'select' }, paths.map((path) => h('option', { value: path }, path)));
+  const secret = h('input', { type: 'password', class: 'input', autocomplete: 'off', spellcheck: 'false' });
+  const digest = h('input', { class: 'input', autocomplete: 'off', spellcheck: 'false', maxlength: 64 });
+  const status = h('p', { role: 'status' });
+  const group = h('fieldset', { class: 'field' },
+    h('label', {}, 'Archive', select), h('label', {}, 'Password', secret),
+    h('label', {}, 'Trusted SHA-256 (optional)', digest), status);
+  const submit = h('button', { class: 'btn btn--primary', type: 'submit' }, 'Unlock');
+  const forget = h('button', { class: 'btn', type: 'button' }, 'Forget password');
+  group.append(submit, forget);
+  async function apply(unlock) {
+    if (group.disabled) return;
+    group.disabled = true;
+    status.textContent = unlock ? 'Verifying archive…' : '';
+    try {
+      if (unlock) {
+        const pending = api.unlockArchive(select.value, secret.value, digest.value.trim());
+        secret.value = '';
+        await pending;
+      } else await api.forgetArchive(select.value);
+      close();
+      recipe.checkNow();
+      toast(unlock ? 'Archive unlocked for this GUI session.' : 'Password forgotten for new readers.');
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      group.disabled = false;
+    }
+  }
+  const form = h('form', { onsubmit: (event) => { event.preventDefault(); apply(true); } }, h('p', null, 'For queued jobs or repeated use, unlock the archive for this GUI session. Start training can also request a password for one run.'), group);
+  forget.addEventListener('click', () => apply(false));
+  const { close, closed } = openDialog({ title: 'Manage session passwords', body: form });
+  closed.then(() => { secret.value = ''; });
+  secret.focus();
+}
 /** The check's message for a dataset folder or file that does not exist. */
 const MISSING_PATH = /^Path was not found\b/;
 const IR_WORDS = folderWords('image_restoration');
@@ -277,8 +322,12 @@ export function mountForm(el) {
   const isVideoDataset = (base, c = config()) => String(getAt(c, base)?.type ?? '').toLowerCase() === VIDEO_DATASET;
   const isRdual = (c = config()) => String(c.network_g?.type ?? '').toLowerCase() === 'rdual';
   /** A dataset of the type that can read ZIP archives, and one that does (ZIP storage chosen: dataroot_gt names files). */
-  const readsZip = (base, c = config()) => String(getAt(c, base)?.type ?? '').toLowerCase() === ZIP_DATASET.toLowerCase();
-  const isZipDataset = (base, c = config()) => readsZip(base, c) && getAt(c, [...base, 'io_backend', 'type']) === 'zip';
+  const datasetType = (base, c = config()) => String(getAt(c, base)?.type ?? '').toLowerCase().replace(/_trainner$/, '');
+  const pairedImages = (base, c = config()) => datasetType(base, c) === 'pairedimagedataset';
+  const readsZip = (base, c = config()) => pairedImages(base, c) || datasetType(base, c) === 'realesrgandataset';
+  const readsArchive = (base, type, c = config()) =>
+    readsZip(base, c) && Object.hasOwn(archiveFormats, type) && (type !== '7z' || !pairedImages(base, c));
+  const isZipDataset = (base, c = config()) => readsArchive(base, getAt(c, [...base, 'io_backend', 'type']), c);
   /** A recipe that sets up distillation or names teacher weights: the Network section offers to add the teacher. */
   const wantsTeacher = (c = config()) => isPlainObject(c.train?.distillation) || (typeof c.path?.pretrain_network_g_teacher === 'string' && c.path.pretrain_network_g_teacher !== '');
 
@@ -496,36 +545,40 @@ export function mountForm(el) {
           out.lead = 'Folder that holds the training videos, or single video files. Several entries are separated by commas.';
           out.pickTitle = 'Folder with the training videos';
         } else if (key === 'dataroot_lq') out.lead = 'Not used: the low quality clips are made on the fly.';
+      } else if (key === 'dataroot_lq' && pairedImages(path.slice(0, 2)) && isZipDataset(path.slice(0, 2))) {
+        out.lead = 'Leave empty. The archive supplies the low-quality images.';
       } else if (key === 'dataroot_gt') {
         const base = path.slice(0, 2);
         if (isZipDataset(base)) {
           // ZIP storage reads archive files: the row asks for them, not for a folder.
-          out.lead = 'The .zip files that hold the images, in place of folders.';
-          out.browse = { mode: 'file', extensions: ['.zip'] };
-          out.pickTitle = 'Choose a ZIP archive of images';
+          if (pairedImages(base)) out.caption = 'Paired image archive';
+          out.lead = pairedImages(base)
+            ? 'Select one archive with an HQ, HR or GT folder and an LQ or LR folder at the same depth.'
+            : 'Select the archive files that hold the training images.';
+          out.browse = { mode: 'file', extensions: archiveFormats[getAt(config(), [...base, 'io_backend', 'type'])] };
+          out.pickTitle = 'Choose an image archive';
         } else {
           // A .zip file where archives are not read: the row says what reads them.
           out.note = (value, isSet) =>
-            isSet && toList(value).some((p) => /\.zip$/i.test(p))
-              ? { text: readsZip(base) ? 'A .zip file is read once io_backend.type is zip.' : `ZIP archives are read by ${ZIP_DATASET} only, with io_backend.type set to zip.`, warn: true }
+            isSet && toList(value).some((p) => /\.(zip|7z)$/i.test(p))
+              ? { text: pairedImages(base) ? 'Choose zip for ordinary ZIPs or secure_archive for AES-256 Store ZIP and 7z.' : readsZip(base) ? 'Choose zip, 7z, or secure_archive under io_backend.type.' : 'Choose an archive-capable dataset.', warn: true }
               : null;
         }
       }
     }
     if (path.length === 4 && path[0] === 'datasets' && path[2] === 'io_backend' && key === 'type' && (kind.kind === 'string' || kind.kind === 'enum')) {
       // The storage types the schema names; a dataset class added to the trainer may read another, so any
-      // text can be typed. ZIP is read by one dataset type: it is listed for that type alone, and the row
-      // says so when another type has it.
+      // text can be typed. Only offer archive formats supported by the selected dataset.
       const base = path.slice(0, 2);
       const named = (kind.options ?? kind.suggestions ?? []).filter((t) => typeof t === 'string');
       out.kind = { ...kind, kind: 'string', options: undefined, suggestions: undefined };
       out.choices = {
         listLabel: 'Storage types',
-        getChoices: () => toChoices(named.filter((t) => t !== 'zip' || readsZip(base)).map((t) => ({ value: t, note: t === 'zip' ? '.zip archives' : null }))),
+        getChoices: () => toChoices(named.filter((t) => !Object.hasOwn(archiveFormats, t) || readsArchive(base, t)).map((t) => ({ value: t, note: t === 'secure_archive' ? 'AES-256 Store (.7z or .zip)' : archiveFormats[t]?.join(', ') }))),
       };
       out.note = (value, isSet) => {
-        if (!isSet || value !== 'zip') return null;
-        return readsZip(base) ? 'dataroot_gt names the .zip files. ZIP storage takes no other io_backend option.' : { text: `ZIP storage is read by ${ZIP_DATASET} only.`, warn: true };
+        if (!isSet || !Object.hasOwn(archiveFormats, value)) return null;
+        return readsArchive(base, value) ? 'Select the archive in dataroot_gt.' : { text: 'This dataset does not support the selected archive format.', warn: true };
       };
     }
     if (path.length === 2 && path[0] === 'path' && key === 'neuflow_weights' && isRdual()) out.lead = NEUFLOW_RDUAL;
@@ -1665,6 +1718,7 @@ export function mountForm(el) {
             { class: 'form__blockhead' },
             h('h3', { class: 'form__blocktitle', dataset: { path: pathKey(base) } }, h('span', { class: 'mono' }, key), typeof v.name === 'string' && v.name !== key ? h('span', { class: 'muted' }, v.name) : null),
             check,
+            v.io_backend?.type === 'secure_archive' ? h('button', { type: 'button', class: 'btn btn--sm', onclick: () => unlockDataset(toList(getAt(config(), base)?.dataroot_gt)) }, 'Manage session passwords…') : null,
             h(
               'button',
               {

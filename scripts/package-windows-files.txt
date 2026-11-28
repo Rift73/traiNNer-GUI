@@ -1188,6 +1188,7 @@ trainner_config/semantic_segmentation_task.py
 trainner_config/tabular_task.py
 trainner_config/tasks.py
 trainner_data/__init__.py
+trainner_data/archive_keys.py
 trainner_data/coco.py
 trainner_data/file_version.py
 trainner_data/frame_sequences.py
@@ -1195,6 +1196,7 @@ trainner_data/lmdb.py
 trainner_data/manifests.py
 trainner_data/numeric_records.py
 trainner_data/paired_identity.py
+trainner_data/stored_archives.py
 trainner_data/supervised_identity.py
 trainner_data/supervised_manifest.py
 trainner_data/task_folders.py

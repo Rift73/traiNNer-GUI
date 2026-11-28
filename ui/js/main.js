@@ -12,7 +12,7 @@ import { catalog } from './state/catalog.js';
 import { videoPrep, counts as videoCounts, jobActive, exampleUnchosen, VIDEO_DATASET } from './state/video-prep.js';
 import { revealVideoPanel, askAndPrepare } from './recipe/video-prep.js';
 import { countIssues, loading, notice, toast, confirmOnPhone } from './ui.js';
-import { startTraining, addToQueue, go, runHref, queueHref } from './actions.js';
+import { startTraining, lockedStartArchives, addToQueue, go, runHref, queueHref } from './actions.js';
 
 const VIEWS = {
   data: { title: 'Data', load: () => import('./views/data.js') },
@@ -351,6 +351,10 @@ function nextStep() {
   if (video) return video;
 
   const { errors, warnings } = countIssues(r.issues);
+  if (lockedStartArchives(r).length) {
+    return { tone: '', text: 'Enter the archive password when you start training.',
+      action: { label: 'Start training', run: () => startTraining(), primary: true } };
+  }
   if (errors || !r.ok) {
     // A template names example folders. When the only errors are data paths that are not there, the
     // step that fixes them is choosing real data, not reading an error list.

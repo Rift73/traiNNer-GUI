@@ -150,8 +150,8 @@ export const runs = {
    * @param {string} yaml
    * @param {string} [requestId] one per confirmed start; repeating it does not start a second run
    */
-  async start(yaml, requestId = newRequestId()) {
-    const run = await api.startRun(yaml, requestId);
+  async start(yaml, requestId = newRequestId(), archives = []) {
+    const run = await (archives.length ? api.startEncryptedRun(yaml, requestId, archives) : api.startRun(yaml, requestId));
     upsert(run);
     if (run && run.id !== undefined) select(run.id);
     refresh();

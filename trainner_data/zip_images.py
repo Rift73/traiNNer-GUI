@@ -6,7 +6,7 @@ import os
 import posixpath
 import stat
 from collections import deque
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from functools import cache
@@ -19,7 +19,7 @@ from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo, _get_decompressor
 from trainner_data.file_version import artifact_version
 
 if TYPE_CHECKING:
-    from trainner_config.options import DatasetOptions
+    from trainner_config.options import DatasetOptions, ReduxOptions
 
 
 class ZipConfigError(ValueError):
@@ -30,10 +30,14 @@ class ZipConfigError(ValueError):
 
 def validate_zip_dataset(dataset: DatasetOptions) -> list[str]:
     """Validate ZIP options before opening either the manifest or the archives."""
-    if dataset.type.lower() != "realesrgandataset":
-        raise ZipConfigError(
-            "io_backend.type", "ZIP storage requires RealESRGANDataset."
-        )
+    paired = dataset.type.lower() == "pairedimagedataset"
+    if paired:
+        if dataset.io_backend.get("type") not in ("zip", "secure_archive"):
+            raise ZipConfigError("io_backend.type", "Choose zip or secure_archive for paired archives.")
+        if dataset.dataroot_lq:
+            raise ZipConfigError("dataroot_lq", "Leave dataroot_lq empty. The paired archive contains both quality folders.")
+    elif dataset.type.lower() != "realesrgandataset":
+        raise ZipConfigError("io_backend.type", "ZIP storage requires PairedImageDataset or RealESRGANDataset.")
     if dataset.target_dataroot_gt is not None:
         raise ZipConfigError(
             "target_dataroot_gt",
@@ -43,16 +47,26 @@ def validate_zip_dataset(dataset: DatasetOptions) -> list[str]:
     if extra:
         raise ZipConfigError(
             "io_backend",
-            f"ZIP storage accepts only io_backend.type. Remove {', '.join(extra)}.",
+            f"Archive storage accepts only io_backend.type. Remove {', '.join(extra)}.",
         )
     roots = dataset.dataroot_gt
     if isinstance(roots, str):
         roots = [roots]
     if not roots or any(not root.strip() or "\x00" in root for root in roots):
         raise ZipConfigError(
-            "dataroot_gt", "Select one or more ZIP archives in dataroot_gt."
+            "dataroot_gt", "Select one or more image archives in dataroot_gt."
         )
+    if paired and len(roots) != 1:
+        raise ZipConfigError("dataroot_gt", "Select one archive containing both quality folders.")
     return roots
+
+
+def validate_private_recipe(opt: ReduxOptions, phase: str) -> None:
+    if phase != "train":
+        raise ZipConfigError("io_backend.type", "Encrypted archives are supported for the training split.")
+    if (opt.high_order_degradations_debug or (opt.train and opt.train.moa_debug)
+            or (opt.logger and opt.logger.training_sample_steps)):
+        raise ZipConfigError("io_backend.type", "Disable OTF debug, MoA debug and training sample capture when using encrypted data.")
 
 
 def _require_zip_suffix(archive: str) -> None:
@@ -168,6 +182,95 @@ def selected_zip_names(
     )
 
 
+def paired_zip_names(
+    archive: str, source: ZipFile, filename_tmpl: str, manifest: list[str] | None
+) -> list[str]:
+    return paired_member_names(archive, _selected_zip_names(archive, source, None), filename_tmpl, manifest)
+
+
+def paired_member_names(
+    archive: str, members: Iterable[str], filename_tmpl: str, manifest: Sequence[str] | None
+) -> list[str]:
+    """Pair verified archive members in dataset order, GT followed by LQ."""
+    from trainner_data.task_folders import IMAGE_EXTENSIONS
+
+    high = {"hq", "hr", "gt"}
+    low = {"lq", "lr"}
+    extensions = IMAGE_EXTENSIONS | {
+        ".apng", ".avif", ".avifs", ".dds", ".dng", ".exr", ".gif", ".hdr",
+        ".heic", ".heif", ".ico", ".j2k", ".jfif", ".jp2", ".jpe", ".jxl", ".jxr",
+        ".pbm", ".pgm", ".pnm", ".ppm", ".psd", ".qoi", ".tga",
+    }
+    levels: dict[int, set[str]] = {}
+    images = []
+    for name in members:
+        if posixpath.splitext(name)[1].lower() not in extensions:
+            continue
+        parts = name.split("/")
+        if "__MACOSX" in parts:
+            continue
+        images.append(name)
+        for i, folder in enumerate(parts[:-1]):
+            if folder.lower() in high or folder.lower() in low:
+                levels.setdefault(i, set()).add("/".join(parts[:i + 1]))
+
+    candidates = []
+    for depth, folders in levels.items():
+        gt = sorted(f for f in folders if posixpath.basename(f).lower() in high)
+        lq = sorted(f for f in folders if posixpath.basename(f).lower() in low)
+        if gt and lq:
+            if len(gt) != 1 or len(lq) != 1:
+                raise ValueError(f"Ambiguous quality folders at depth {depth + 1} in {archive}: {', '.join(gt + lq)}.")
+            candidates.append((gt[0], lq[0]))
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one HQ/HR/GT and LQ/LR folder pair at the same depth in {archive}; found {len(candidates)}.")
+
+    gt_root, lq_root = candidates[0]
+
+    def by_stem(root: str) -> dict[str, str]:
+        prefix = root + "/"
+        by_stem = {}
+        for name in images:
+            if name.startswith(prefix):
+                stem = posixpath.splitext(name[len(prefix):])[0]
+                if stem in by_stem:
+                    raise ValueError(f"Duplicate image stem in {archive}!/{root}: {stem!r}.")
+                by_stem[stem] = name
+        return by_stem
+
+    gt_members, lq_members = by_stem(gt_root), by_stem(lq_root)
+    if manifest is None:
+        stems = sorted(gt_members)
+    else:
+        stems = []
+        for entry in manifest:
+            relative = _manifest_zip_name(archive, entry)
+            stem = posixpath.splitext(relative)[0]
+            if gt_members.get(stem) != gt_root + "/" + relative:
+                raise ValueError(f"Missing manifest image in {archive}!/{gt_root}: {relative!r}.")
+            stems.append(stem)
+        if not stems:
+            raise ValueError(f"Empty paired ZIP manifest for {archive}.")
+
+    names = []
+    matched = {}
+    for stem in stems:
+        directory, basename = posixpath.split(stem)
+        try:
+            lq_stem = posixpath.join(directory, filename_tmpl.format(basename))
+        except (ValueError, KeyError, IndexError, AttributeError) as exc:
+            raise ValueError(f"Invalid paired filename_tmpl {filename_tmpl!r}.") from exc
+        if lq_stem not in lq_members:
+            raise ValueError(f"Missing LQ counterpart in {archive}!/{lq_root} for {gt_members[stem]!r}.")
+        if matched.setdefault(lq_stem, stem) != stem:
+            raise ValueError(f"Multiple GT images match {lq_members[lq_stem]!r} in {archive}.")
+        names.extend((gt_members[stem], lq_members[lq_stem]))
+    if manifest is None and len(matched) != len(lq_members):
+        unmatched = next(key for key in lq_members if key not in matched)
+        raise ValueError(f"Missing GT counterpart for {archive}!/{lq_members[unmatched]}.")
+    return names
+
+
 def validate_zip_archive(archive: str, manifest: list[str] | None = None) -> None:
     """Validate selection without collecting or sorting unmanifested members."""
     zip_archive_stat(archive)
@@ -199,13 +302,16 @@ class _IndexedZipFile(ZipFile):
 
 
 def _index_archive(
-    archive: str, manifest: list[str] | None, records: bytearray
+    archive: str, manifest: list[str] | None, records: bytearray, paired_template: str | None
 ) -> tuple[list[str], str]:
     zip_archive_stat(archive)
     with open(archive, "rb") as raw:
         version = artifact_version(os.fstat(raw.fileno()))
         with ZipFile(raw) as source:
-            names = selected_zip_names(archive, source, manifest)
+            if paired_template is None:
+                names = selected_zip_names(archive, source, manifest)
+            else:
+                names = paired_zip_names(archive, source, paired_template, manifest)
             for name in names:
                 info = source.getinfo(name)
                 records.extend(
@@ -225,7 +331,8 @@ def _index_archive(
 
 
 class ZipImageReader:
-    def __init__(self, roots: Iterable[str], manifest: list[str] | None = None) -> None:
+    def __init__(self, roots: Iterable[str], manifest: list[str] | None = None,
+                 *, paired_template: str | None = None) -> None:
         # Studio imports the selection helpers without loading the training runtime.
         import torch
 
@@ -235,7 +342,7 @@ class ZipImageReader:
         records = bytearray()
         for root in roots:
             archive = os.path.abspath(root)
-            names, version = _index_archive(archive, manifest, records)
+            names, version = _index_archive(archive, manifest, records, paired_template)
             if self._identities.setdefault(archive, version) != version:
                 raise ValueError(f"ZIP archive changed during indexing: {archive}")
             self.paths.extend(names)
@@ -252,6 +359,9 @@ class ZipImageReader:
         # The parent keeps the original bytearray alive even if spawning a
         # DataLoader remaps the tensor. Only send the shareable copy to workers.
         return {**vars(self), "_handles": {}, "_buffer": None}
+
+    def archive_version(self, archive: str) -> str:
+        return self._identities[archive]
 
     def _handle(self, archive: str) -> _IndexedZipFile:
         if self._pid != os.getpid():
@@ -304,38 +414,48 @@ class ZipImageReader:
     def read_ahead(
         self, indices: Iterable[int], *, in_worker: bool
     ) -> Generator[bytes, None, None]:
-        context = (
-            nullcontext(_worker_pool())
-            if in_worker
-            else ThreadPoolExecutor(max_workers=1)
-        )
-        with context as pool:
-            pending = deque()
-            pending_bytes = 0
-            try:
-                for index in indices:
-                    info = self._member(index)
-                    # Large images still load, one at a time. Do not queue other
-                    # full uncompressed members alongside an oversized member.
-                    while pending and (
-                        len(pending) >= 5
-                        or pending_bytes + info.file_size > _MAX_AHEAD_BYTES
-                    ):
-                        size, future = pending.popleft()
-                        pending_bytes -= size
-                        yield future.result()
-                    pending.append(
-                        (
-                            info.file_size,
-                            pool.submit(self._read_member, self.storage[index], info),
-                        )
+        def requests() -> Iterator[tuple[int, Callable[..., bytes], tuple[str, ZipInfo]]]:
+            for index in indices:
+                info = self._member(index)
+                yield info.file_size, self._read_member, (self.storage[index], info)
+
+        return prefetch_records(requests(), in_worker)
+
+
+def prefetch_records(
+    requests: Iterable[tuple[int, Callable[..., bytes], tuple]], in_worker: bool
+) -> Generator[bytes, None, None]:
+    context = (
+        nullcontext(_worker_pool())
+        if in_worker
+        else ThreadPoolExecutor(max_workers=1)
+    )
+    with context as pool:
+        pending = deque()
+        pending_bytes = 0
+        try:
+            for size, read, args in requests:
+                # Large images still load, one at a time. Do not queue other
+                # full uncompressed members alongside an oversized member.
+                while pending and (
+                    len(pending) >= 5
+                    or pending_bytes + size > _MAX_AHEAD_BYTES
+                ):
+                    ready_size, future = pending.popleft()
+                    pending_bytes -= ready_size
+                    yield future.result()
+                pending.append(
+                    (
+                        size,
+                        pool.submit(read, *args),
                     )
-                    pending_bytes += info.file_size
-                while pending:
-                    yield pending.popleft()[1].result()
-            finally:
-                outstanding = [future for _, future in pending]
-                for future in outstanding:
-                    future.cancel()
-                if outstanding:
-                    wait(outstanding)
+                )
+                pending_bytes += size
+            while pending:
+                yield pending.popleft()[1].result()
+        finally:
+            outstanding = [future for _, future in pending]
+            for future in outstanding:
+                future.cancel()
+            if outstanding:
+                wait(outstanding)

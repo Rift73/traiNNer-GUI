@@ -224,6 +224,59 @@ h2,
   grid-area: view;
 }
 
+@property --run-collapse {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-run-wheel] {
+    transition: --run-collapse 180ms ease-out;
+  }
+}
+
+:root[data-part="run"] :is(.mback, .mtitle, .rail__end, .runs__part > .tabs),
+:root[data-part="run"] .app::before {
+  --ink-visible: calc(1 - min(var(--run-collapse), var(--tab-overlap, 1)));
+  opacity: var(--ink-visible);
+  mask-image: linear-gradient(to bottom, black, rgb(0 0 0 / var(--ink-visible)));
+}
+
+:root[data-part="run"] :is(.mback, .mtitle, .rail__end) {
+  z-index: 2;
+  transform: translateY(calc(-1 * var(--bar-h) * var(--run-collapse)));
+}
+
+:root[data-run-bars-hidden] :is(.mback, .rail__end) {
+  pointer-events: none;
+}
+
+/* Overlay the header on a stable scrollport. Its initial space scrolls with the
+   facts; the notch and the bottom stations keep their own space. */
+@media (orientation: portrait), (min-height: 561px) {
+  :root[data-part="run"] .view {
+    z-index: 0;
+    --reclaimed-bar: var(--bar-h);
+    margin-top: calc(0px - var(--reclaimed-bar));
+  }
+
+  :root[data-part="run"] .runs__part {
+    scroll-padding-top: calc(var(--reclaimed-bar) * (1 - var(--run-collapse)));
+  }
+
+  :root[data-part="run"] .runs__part::before {
+    content: '';
+    flex: 0 0 var(--reclaimed-bar);
+  }
+
+  :root[data-part="run"] .app::before {
+    z-index: 1;
+    pointer-events: none;
+    transform: translateY(calc(-1 * var(--bar-h) * var(--run-collapse)));
+  }
+}
+
 /* The next step: the sentence, then its actions across the full width. */
 .next {
   grid-area: next;
@@ -392,6 +445,12 @@ h2,
 
   .app::before {
     grid-area: 1 / 2 / 2 / -1;
+  }
+
+  /* This surface also belongs to the Next action beside the header. */
+  :root[data-part="run"] .app::before {
+    opacity: 1;
+    mask-image: none;
   }
 
   .stations {
