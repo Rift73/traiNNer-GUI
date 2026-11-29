@@ -300,12 +300,10 @@ def inspect_resume(config: dict, opt, root: Path) -> tuple[dict, list[dict]]:
         elif identity is not None:
             issue("datasets.train.type", "This replay state requires the original paired image dataset.")
     if ds and (geometry := saved["geometry"]):
-        if geometry.get("accum_iters") != ds.accum_iter:
-            issue(
-                "datasets.train",
-                f"Sampler cursor records accum_iters={geometry.get('accum_iters')!r}. "
-                f"This recipe uses {ds.accum_iter}. Keep the original accumulation for full-state resume.",
-            )
+        if type(geometry.get("accum_iters")) is not int or geometry["accum_iters"] < 1:
+            issue("datasets.train", "The sampler cursor has an invalid saved accumulation count.")
+        if ds.accum_iter < 1:
+            issue("datasets.train.accum_iter", "Use at least one microbatch per optimizer update.")
         if type(ds.batch_size_per_gpu) is int and isinstance(opt.num_gpu, int):
             batch = ds.batch_size_per_gpu * (1 if opt.dist else max(1, opt.num_gpu))
             saved_batch = geometry.get("batch_size")
@@ -314,8 +312,7 @@ def inspect_resume(config: dict, opt, root: Path) -> tuple[dict, list[dict]]:
             elif saved_batch != batch:
                 issue(
                     "datasets.train.batch_size_per_gpu",
-                    f"Resume changes the batch size from {saved_batch} to {batch} samples per rank. "
-                    "This changes how samples are grouped into updates.",
+                    f"Resume changes the microbatch from {saved_batch} to {batch} samples per rank.",
                     "warning",
                 )
     return summary, issues

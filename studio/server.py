@@ -537,6 +537,8 @@ class Services:
             overrides = {}
             if "batchSize" in body:
                 overrides["batch_size"] = required(body, "batchSize", int)
+            if "accumIter" in body:
+                overrides["accum_iter"] = required(body, "accumIter", int)
             if "learningRates" in body:
                 overrides["learning_rates"] = required(body, "learningRates", dict)
             return self.runs.resume(

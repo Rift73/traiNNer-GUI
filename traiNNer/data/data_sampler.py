@@ -237,7 +237,11 @@ def restore_sampler_cursor(
     ):
         raise ValueError(f"Invalid sampler cursor position. {restart}")
 
-    changed = {key for key in geometry if saved[key] != geometry[key]}
+    if saved["accum_iters"] < 1:
+        raise ValueError(f"Invalid sampler cursor accumulation. {restart}")
+    # A checkpoint commits a sample position at an optimizer boundary. The
+    # next update can group its microbatches differently at that position.
+    changed = {key for key in geometry if key != "accum_iters" and saved[key] != geometry[key]}
     if changed - {"batch_size"}:
         if (
             auto_batch_size_per_gpu is not None

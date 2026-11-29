@@ -326,8 +326,8 @@ export const api = {
   saveCheckpoint: (id, attemptId, previousRequestId, opts) => post('/api/runs/checkpoint', { id, attemptId, previousRequestId: previousRequestId ?? null }, opts),
   /**
    * `params.trainWorkers` (a positive integer) only for a run whose detail says `resumeWorkerOverride: true`.
-   * `params.batchSize` (a positive integer) and `params.learningRates` ({g?, d?, ae?}, each a number 0 or
-   * more) only for a run whose detail has `resumeSettings: {batchSize: number|null, learningRates: {g?, d?,
+   * `params.batchSize` and `params.accumIter` (positive integers) and `params.learningRates` ({g?, d?, ae?}, each a number 0 or
+   * more) only for a run whose detail has `resumeSettings: {batchSize: number|null, accumIter: number|null, learningRates: {g?, d?,
    * ae?: number|null}}`, and only the values that differ from it.
    */
   resumeRun: (id, params, opts) => post('/api/runs/resume', { id, ...params }, opts),

@@ -65,7 +65,7 @@ const RESUME_RATES = [
  * What the service lets a stopped or failed run change when it resumes (GET /api/run `resumeSettings`), or
  * null where it offers nothing. A value of null means the run's recipe sets none. There is one learning rate
  * per optimizer the run configures; a run with a single optimizer needs no name for it.
- * @returns {{batchSize: number|null, rates: Array<{key: string, label: string, value: number|null}>}|null}
+ * @returns {{batchSize: number|null, accumIter: number|null, rates: Array<{key: string, label: string, value: number|null}>}|null}
  */
 function resumeSettingsOf(run) {
   const given = run?.resumeSettings;
@@ -75,6 +75,7 @@ function resumeSettingsOf(run) {
   const configured = RESUME_RATES.filter(([key]) => rates[key] !== undefined);
   return {
     batchSize: number(given.batchSize),
+    accumIter: number(given.accumIter),
     rates: configured.map(([key, word]) => ({ key, label: configured.length > 1 ? `${word} learning rate` : 'Learning rate', value: number(rates[key]) })),
   };
 }
@@ -1081,6 +1082,15 @@ export function createRunDetail(host, { id, summary = null }) {
       },
       said: (value) => `batch size ${value} per GPU`,
     });
+    const accumRow = field({
+      label: 'Gradient accumulation steps',
+      current: settings.accumIter,
+      help: 'Number of microbatches per optimizer update.',
+      check: whole,
+      inputmode: 'numeric',
+      put: (params, value) => { params.accumIter = value; },
+      said: (value) => `accumulation steps ${value}`,
+    });
     // No number pad for a learning rate: it has no "e" and no minus, and a rate is often written 1e-4.
     const rateRows = settings.rates.map(({ key, label, value: current }) =>
       field({
@@ -1110,7 +1120,7 @@ export function createRunDetail(host, { id, summary = null }) {
             said: (value) => `${value} data loader worker${value === 1 ? '' : 's'}`,
           })
         : null;
-    const rows = [batchRow, ...rateRows, workerRow].filter(Boolean);
+    const rows = [batchRow, accumRow, ...rateRows, workerRow].filter(Boolean);
 
     // What pressing Resume will do, said before it is pressed.
     const summaryText = h('div', { class: 'notice__body' });
@@ -1206,6 +1216,7 @@ export function createRunDetail(host, { id, summary = null }) {
           "Training continues from the newest training state this run saved, with its optimizer history and its place in the learning rate schedule. A field left as it is keeps the run's value.",
         ),
         batchRow.el,
+        accumRow.el,
         rateRows.map((row) => row.el),
         rateRows.length
           ? h(

@@ -81,8 +81,10 @@ def _resume_settings(config: dict[str, Any]) -> dict[str, Any]:
     datasets = config.get("datasets")
     dataset = datasets.get("train") if isinstance(datasets, dict) else None
     batch = dataset.get("batch_size_per_gpu") if isinstance(dataset, dict) else None
+    accum = dataset.get("accum_iter", 1) if isinstance(dataset, dict) else None
     train = config.get("train")
     return {
+        "accumIter": accum if type(accum) is int and accum > 0 else None,
         "batchSize": batch if type(batch) is int and batch > 0 else None,
         "learningRates": {
             role: recipe_learning_rate(options.get("lr"))
@@ -98,14 +100,20 @@ def _resume_edits(
     batch_size: int | None,
     learning_rates: dict[str, float] | None,
     original_rates: dict[str, float | None] | None,
+    *,
+    accum_iter: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float | None] | None]:
     settings = _resume_settings(config)
     edits = []
-    if batch_size is not None:
-        if type(batch_size) is not int or batch_size < 1:
-            raise ValueError("batchSize must be a positive integer.")
-        if batch_size != settings["batchSize"]:
-            edits.append({"path": ["datasets", "train", "batch_size_per_gpu"], "value": batch_size})
+    for value, key, option in (
+        (batch_size, "batchSize", "batch_size_per_gpu"),
+        (accum_iter, "accumIter", "accum_iter"),
+    ):
+        if value is not None:
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{key} must be a positive integer.")
+            if value != settings[key]:
+                edits.append({"path": ["datasets", "train", option], "value": value})
     if learning_rates is not None:
         if not isinstance(learning_rates, dict):
             raise ValueError("learningRates must be a map of optimizer roles to rates.")
@@ -855,7 +863,10 @@ class RunManager:
             previous = record.get("resumeOriginalLearningRates") if same else None
             if yaml_text is None:
                 quick = quick or {}
-                edits, _ = _resume_edits(original, quick.get("batchSize"), quick.get("learningRates"), previous)
+                edits, _ = _resume_edits(
+                    original, quick.get("batchSize"), quick.get("learningRates"), previous,
+                    accum_iter=quick.get("accumIter"),
+                )
                 if "trainWorkers" in quick:
                     edits.append({"path": ["datasets", "train", "num_worker_per_gpu"], "value": quick["trainWorkers"]})
                 # Resume LR bookkeeping is derived again from the original checkpoint at launch.
@@ -907,6 +918,7 @@ class RunManager:
         *,
         train_workers: int | None = None,
         batch_size: int | None = None,
+        accum_iter: int | None = None,
         learning_rates: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         directory = self._writable(run_id)
@@ -915,10 +927,11 @@ class RunManager:
             _, yaml_text, same_checkpoint = self._resumable_recipe(directory, record)
             if not same_checkpoint:
                 record.pop("resumeOriginalLearningRates", None)
-            if train_workers is not None or batch_size is not None or learning_rates is not None:
+            if any(value is not None for value in (train_workers, batch_size, accum_iter, learning_rates)):
                 config = read_recipe(yaml_text)
                 edits, original_rates = _resume_edits(
-                    config, batch_size, learning_rates, record.get("resumeOriginalLearningRates")
+                    config, batch_size, learning_rates, record.get("resumeOriginalLearningRates"),
+                    accum_iter=accum_iter,
                 )
                 if original_rates is not None:
                     # Keep missing bases distinct from rates declared by a failed attempt.
