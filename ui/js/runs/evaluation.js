@@ -283,10 +283,34 @@ function originWord(run) {
   return '';
 }
 
-function optionLabel(run) {
-  const origin = originWord(run);
-  const word = origin || String(run.status ?? '').toLowerCase() || 'status not reported';
-  return `${run.name || run.id} (${word})`;
+function pickerStatus(run) {
+  return originWord(run) || String(run.status ?? '').toLowerCase() || 'status not reported';
+}
+
+// The service lists the most recently updated records first. Keep the actual id
+// when a comparison link or the attempt picker selects an older record.
+function comparisonRunChoices(list, selectedId) {
+  const byName = new Map();
+  for (const run of list) {
+    const name = run.name || run.id;
+    if (!byName.has(name)) byName.set(name, []);
+    byName.get(name).push(run);
+  }
+  const names = [];
+  let attempts = [];
+  for (const [name, group] of byName) {
+    const selected = group.find((run) => run.id === selectedId);
+    const shown = selected ?? group.find((run) => runStatus(run.status).active) ?? group[0];
+    names.push([shown.id, `${name} (${pickerStatus(shown)})`]);
+    if (selected && group.length > 1) {
+      attempts = group.map((run) => {
+        const when = fmt.dateTime(run.startedAt || run.updatedAt) || run.id;
+        const step = Number.isFinite(run.iteration) ? `iteration ${fmt.int(run.iteration)}` : '';
+        return [run.id, [when, pickerStatus(run), step].filter(Boolean).join(' · ')];
+      });
+    }
+  }
+  return { names, attempts };
 }
 
 /**
@@ -381,6 +405,7 @@ export function mountRunCompare(host, { leftId = null, rightId = null } = {}) {
 
   const selectIds = { left: uid('evaluation-left'), right: uid('evaluation-right') };
   const selects = {};
+  const attemptPickers = {};
   let lastLogFolder = '';
   async function browseLog(side) {
     const ref = parseSide(currentValue(side));
@@ -397,6 +422,14 @@ export function mountRunCompare(host, { leftId = null, rightId = null } = {}) {
   }
   const optionSignature = { left: '', right: '' };
   for (const side of SIDES) {
+    const attempt = h('select', {
+      class: 'select evaluation__select',
+      'aria-label': `${SIDE_WORD[side]} attempt`,
+      onchange: () => choose(side, attempt.value),
+      onblur: () => fillSelect(side),
+    });
+    const field = h('label', { class: 'evaluation__attempt', hidden: true }, 'Attempt', attempt);
+    attemptPickers[side] = { field, attempt };
     selects[side] = h('select', {
       class: 'select evaluation__select',
       id: selectIds[side],
@@ -414,6 +447,7 @@ export function mountRunCompare(host, { leftId = null, rightId = null } = {}) {
         { class: 'evaluation__pick' },
         h('label', { class: 'evaluation__label', for: selectIds[side] }, swatch(side), SIDE_WORD[side]),
         selects[side],
+        attemptPickers[side].field,
         h('button', { class: 'btn', type: 'button', onclick: () => browseLog(side),
           'aria-label': `Browse TensorBoard run folder for the ${side} side` }, 'Browse TensorBoard run folder…'),
       ),
@@ -432,11 +466,20 @@ export function mountRunCompare(host, { leftId = null, rightId = null } = {}) {
 
   function fillSelect(side) {
     const select = selects[side];
-    if (document.activeElement === select) return; // rebuilt on blur; an open list is never replaced
     const list = runs.get().list ?? [];
     const value = currentValue(side) ?? '';
     const ref = parseSide(value);
-    const runEntries = list.map((run) => [run.id, optionLabel(run)]);
+    const { names: runEntries, attempts } = comparisonRunChoices(list, ref?.kind === 'run' ? ref.id : null);
+    const options = (entries) => entries.map(([id, label]) => h('option', { value: id }, label));
+    const { field, attempt } = attemptPickers[side];
+    field.hidden = !attempts.length;
+    const attemptKey = JSON.stringify(attempts);
+    if (document.activeElement !== attempt && attempt.dataset.key !== attemptKey) {
+      mount(attempt, options(attempts));
+      attempt.dataset.key = attemptKey;
+    }
+    if (document.activeElement !== attempt && attempt.value !== value && attempts.length) attempt.value = value;
+    if (document.activeElement === select) return; // rebuild the open list on blur
     const jobEntries = jobs.map((job) => [`${JOB_PREFIX}${job.id}`, jobLabel(job)]);
     if (ref?.kind === 'run' && !list.some((run) => run.id === ref.id)) runEntries.unshift([value, `${value} (not in the run list)`]);
     if (ref?.kind === 'job' && !jobs.some((job) => job.id === ref.id)) {
@@ -454,7 +497,6 @@ export function mountRunCompare(host, { leftId = null, rightId = null } = {}) {
     const signature = [placeholder, value, ...runEntries.map((e) => e.join('=')), '#', ...jobEntries.map((e) => e.join('=')), jobNote].join('|');
     if (signature === optionSignature[side]) return;
     optionSignature[side] = signature;
-    const options = (entries) => entries.map(([id, label]) => h('option', { value: id }, label));
     mount(
       select,
       placeholder ? h('option', { value: '' }, placeholder) : null,

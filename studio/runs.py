@@ -130,6 +130,47 @@ def _resume_edits(
     return edits, original_rates
 
 
+def _resume_editor_issues(base: dict, config: dict) -> list[dict]:
+    issues = []
+
+    def changed(path, message):
+        issues.append({"level": "error", "source": "resume", "path": path, "message": message})
+
+    for key in ("name", "manual_seed", "task", "scale", "auto_resume"):
+        if config.get(key) != base.get(key):
+            changed(key, f"Keep {key} for this run, or start a new run from weights.")
+    for role in ("g", "ae", "d"):
+        key = f"network_{role}"
+        old_type = str((base.get(key) or {}).get("type", "")).casefold()
+        new_type = str((config.get(key) or {}).get("type", "")).casefold()
+        if new_type != old_type:
+            changed(f"{key}.type", f"Keep the checkpoint architecture for {key} when resuming.")
+    old_paths, new_paths = base["path"], config.get("path") or {}
+    for key in old_paths.keys() | new_paths.keys():
+        if key in {
+            "resume_state", "ignore_resume_networks", "results_root", "experiments_root",
+            "pretrain_network_g", "pretrain_network_d", "pretrain_network_ae",
+            "pretrain_network_g_ema", "pretrain_network_ae_ema",
+            "strict_load_g", "strict_load_d", "strict_load_ae",
+            "models", "resume_models", "training_states", "visualization", "log",
+        }:
+            if old_paths.get(key) != new_paths.get(key):
+                changed(f"path.{key}", f"The saved checkpoint controls path.{key} on resume.")
+    old_train, new_train = base["train"], config.get("train") or {}
+    if new_train.get("resume_previous_lrs") != old_train.get("resume_previous_lrs"):
+        changed("train.resume_previous_lrs", "Edit the optimizer learning rate directly. The trainer tracks its previous value.")
+    for role in ("g", "d", "ae"):
+        key = f"optim_{role}"
+        old, new = old_train.get(key) or {}, new_train.get(key) or {}
+        for option in sorted(old.keys() | new.keys()):
+            if option != "lr" and old.get(option) != new.get(option):
+                field = f"train.{key}.{option}"
+                changed(field, f"Changing {field} requires a new run from weights with a fresh optimizer.")
+    if new_train.get("total_iter", 0) <= int(Path(old_paths["resume_state"]).stem):
+        changed("train.total_iter", "Set the training target above the checkpoint iteration.")
+    return issues
+
+
 def _extend_completed_recipe(
     text: str,
     experiment: Path,
@@ -788,6 +829,78 @@ class RunManager:
                 record.pop("resumeOriginalLearningRates", None)
             return self._launch(directory, record, text)
 
+    def resume_editor(self, run_id: str, *, attempt_id: str, quick: dict | None = None,
+                      binding: dict | None = None, yaml_text: str | None = None,
+                      weights_only: bool = False, launch: bool = False) -> dict:
+        """Bind the editor and its eventual launch to the same complete checkpoint."""
+        directory = self._writable(run_id)
+        with _control(self._control_path(directory)):
+            _, record = self._managed(run_id)
+            attempt, base, same = self._resumable_recipe(directory, record)
+            if record["attempt"] != attempt_id:
+                raise ValueError("This run has another attempt. Reopen its resume editor.")
+            original = read_recipe(base)
+            paths = original["path"]
+            checkpoint = Path(paths["resume_state"])
+            pins = {"resume_state": str(checkpoint)}
+            models = checkpoint.parent.parent / "models"
+            for role in ("g", "g_ema", "d", "ae", "ae_ema"):
+                key = f"pretrain_network_{role}"
+                if path := paths.get(key):
+                    weight = Path(path)
+                    if weight.parent in (models, models / "resume_models") and weight.stem == f"net_{role}_{checkpoint.stem}":
+                        pins[key] = path
+            context = {"id": run_id, "attemptId": attempt.name, "iteration": int(checkpoint.stem),
+                       "versions": {key: artifact_version(Path(path).stat()) for key, path in pins.items()}}
+            previous = record.get("resumeOriginalLearningRates") if same else None
+            if yaml_text is None:
+                quick = quick or {}
+                edits, _ = _resume_edits(original, quick.get("batchSize"), quick.get("learningRates"), previous)
+                if "trainWorkers" in quick:
+                    edits.append({"path": ["datasets", "train", "num_worker_per_gpu"], "value": quick["trainWorkers"]})
+                # Resume LR bookkeeping is derived again from the original checkpoint at launch.
+                edits = [e for e in edits if e["path"] != ["train", "resume_previous_lrs"]]
+                return {"yaml": render(base, edits) if edits else base, "resumeEdit": context}
+
+            if context != binding:
+                raise ValueError("The saved checkpoint changed. Reopen this run’s resume editor.")
+            config = read_recipe(yaml_text)
+            if weights_only:
+                edits = [{"path": ["path", key], "value": path} for key, path in pins.items() if key != "resume_state"]
+                edits.extend([{"path": ["path", "resume_state"], "value": None},
+                              {"path": ["auto_resume"], "value": False}])
+                for key in ("restart_scheduler", "resume_previous_lrs"):
+                    if key in (config.get("train") or {}):
+                        edits.append({"path": ["train", key], "remove": True})
+                return {"yaml": render(yaml_text, edits)}
+
+            issues = _resume_editor_issues(original, config)
+            if not launch:
+                return {"issues": issues}
+            if issues:
+                raise ValueError(issues[0]["message"])
+            rates = _resume_settings(config)["learningRates"]
+            edits, previous = _resume_edits(original, None, {k: v for k, v in rates.items() if v is not None}, previous)
+            hints = [e for e in edits if e["path"] == ["train", "resume_previous_lrs"]]
+            if previous is None:
+                record.pop("resumeOriginalLearningRates", None)
+            else:
+                record["resumeOriginalLearningRates"] = previous
+            record.update(_summary(config))
+            return self._launch(directory, record, render(yaml_text, hints) if hints else yaml_text)
+
+    def _resumable_recipe(self, directory: Path, record: dict) -> tuple[Path, str, bool]:
+        attempt = _attempt(directory, record)
+        control = self._control_path(attempt)
+        if process.lock_held(control / "active.lock"):
+            raise ValueError("Wait for the trainer processes to exit before resuming.")
+        if _state(attempt, control)["status"] not in {"stopped", "failed"}:
+            raise ValueError("Resume requires a stopped or failed run.")
+        if "curriculum" in record:
+            raise ValueError("Retry this curriculum phase and release its new queue entry.")
+        text, same = self._resume_recipe(attempt, self._experiment(directory, record))
+        return attempt, text, same
+
     def resume(
         self,
         run_id: str,
@@ -799,21 +912,7 @@ class RunManager:
         directory = self._writable(run_id)
         with _control(self._control_path(directory)):
             _, record = self._managed(run_id)
-            attempt = _attempt(directory, record)
-            control = self._control_path(attempt)
-            if process.lock_held(control / "active.lock"):
-                raise ValueError(
-                    "Wait for the trainer processes to exit before resuming."
-                )
-            if _state(attempt, control)["status"] not in {"stopped", "failed"}:
-                raise ValueError("Resume requires a stopped or failed run.")
-            if "curriculum" in record:
-                raise ValueError(
-                    "Retry this curriculum phase and release its new queue entry."
-                )
-            # Reuse private copies of any teacher or other persistent pretrained
-            # inputs when resuming a run launched under a reproduction precondition.
-            yaml_text, same_checkpoint = self._resume_recipe(attempt, self._experiment(directory, record))
+            _, yaml_text, same_checkpoint = self._resumable_recipe(directory, record)
             if not same_checkpoint:
                 record.pop("resumeOriginalLearningRates", None)
             if train_workers is not None or batch_size is not None or learning_rates is not None:

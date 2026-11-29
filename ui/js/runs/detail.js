@@ -1133,7 +1133,8 @@ export function createRunDetail(host, { id, summary = null }) {
       setText(summaryText, lines.length ? lines.join(' ') : 'Nothing is changed yet: Resume continues the run as it was.');
     }
 
-    async function submit() {
+    const sourceAttempt = run.attemptId;
+    async function submit(editFull = false) {
       if (sending) return;
       const params = {};
       const said = [];
@@ -1149,6 +1150,21 @@ export function createRunDetail(host, { id, summary = null }) {
       }
       if (wrong) {
         wrong.input.focus();
+        return;
+      }
+      if (editFull === true) {
+        sending = true;
+        try {
+          const draft = await api.resumeRecipe(id, sourceAttempt, params);
+          if (!open || destroyed) return;
+          closeDialog(true);
+          await openAsRecipe({ ...draft, name, label: name });
+        } catch (error) {
+          if (open) mountNodes(answer, notice('err', error.message));
+          else toast(error.message, { kind: 'err' });
+        } finally {
+          sending = false;
+        }
         return;
       }
       sending = true;
@@ -1199,6 +1215,7 @@ export function createRunDetail(host, { id, summary = null }) {
             )
           : null,
         workerRow?.el,
+        h('button', { class: 'btn', type: 'button', onclick: () => submit(true) }, 'Edit full recipe…'),
         summary,
         answer,
       ],

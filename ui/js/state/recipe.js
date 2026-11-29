@@ -21,6 +21,7 @@ const EMPTY = {
   baseYaml: '',
   /** human label of the starting point, e.g. "template Compact_OTF_gan" */
   baseLabel: '',
+  resumeEdit: null,
   /** text as last loaded or saved; null when it was never saved */
   savedYaml: null,
   /** revision of the saved file this text was loaded from or saved to (only for recipes/<name>.yml) */
@@ -64,6 +65,7 @@ const saveDraft = debounce(() => {
     yaml: s.yaml,
     baseYaml: s.baseYaml,
     baseLabel: s.baseLabel,
+    resumeEdit: s.resumeEdit,
     savedYaml: s.savedYaml,
     revision: s.revision,
   });
@@ -76,7 +78,7 @@ async function runCheck() {
   checkAbort = control;
   store.set({ check: 'checking' });
   try {
-    const result = await api.preflight(yaml, { signal: control.signal });
+    const result = await api.preflight(yaml, { signal: control.signal }, store.get().resumeEdit ?? undefined);
     if (control.signal.aborted || store.get().yaml !== yaml) return;
     const hasConfig = result && result.config && typeof result.config === 'object';
     store.set((s) => ({
@@ -125,7 +127,7 @@ async function expandCompactDraft(yaml) {
  * @param {{label?: string, saved?: boolean}} [options] label describes the starting point;
  *   saved=false marks text that does not exist on disk yet (pasted, or a template copy).
  */
-function load(doc, { label = '', saved = true } = {}) {
+function load(doc, { label = '', saved = true, resumeEdit = null } = {}) {
   store.set({
     ...EMPTY,
     phase: 'open',
@@ -134,10 +136,11 @@ function load(doc, { label = '', saved = true } = {}) {
     yaml: doc.yaml,
     baseYaml: doc.yaml,
     baseLabel: label || doc.name || '',
+    resumeEdit,
     savedYaml: saved ? doc.yaml : null,
     revision: saved && isSavedPath(doc.path) && typeof doc.revision === 'string' ? doc.revision : null,
   });
-  saveDraft();
+  saveDraft.flush();
   scheduleCheck.flush();
   void expandCompactDraft(doc.yaml);
 }
@@ -230,6 +233,7 @@ function restore() {
     path: draft.path ?? null,
     name: draft.name ?? '',
     yaml: draft.yaml,
+    resumeEdit: draft.resumeEdit ?? null,
     baseYaml: typeof draft.baseYaml === 'string' ? draft.baseYaml : draft.yaml,
     baseLabel: draft.baseLabel ?? '',
     savedYaml: typeof draft.savedYaml === 'string' ? draft.savedYaml : null,

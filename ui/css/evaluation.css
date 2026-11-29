@@ -26,6 +26,7 @@
 }
 
 .evaluation__pick {
+  align-self: flex-start;
   display: grid;
   gap: var(--s1);
   min-width: 0;
@@ -43,6 +44,13 @@
 
 .evaluation__select {
   min-width: 0;
+}
+
+.evaluation__attempt {
+  display: grid;
+  gap: var(--s1);
+  font-size: var(--text-sm);
+  color: var(--ink-2);
 }
 
 .evaluation__swap {

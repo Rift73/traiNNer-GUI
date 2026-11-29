@@ -203,7 +203,12 @@ export const api = {
   saveRecipe: (name, yaml, revision, opts) => post('/api/recipes', compact({ name, yaml, revision }), opts),
 
   /** => {ok, issues:[{level, path, message}], summary:{name, task, architecture, scale}, config?} */
-  preflight: (yaml, opts) => post('/api/preflight', { yaml }, opts),
+  preflight: (yaml, opts, resumeEdit) => post('/api/preflight', compact({ yaml, resumeEdit }), opts),
+  resumeRecipe: (id, attemptId, quick) => post('/api/run/resume-recipe', { id, attemptId, quick }),
+  recipeFromWeights: (yaml, resumeEdit) => post('/api/run/recipe-from-weights', { yaml, resumeEdit }),
+  resumeEdited: (yaml, resumeEdit, archives) => archives.length
+    ? post('/api/archives/resume', { yaml, resumeEdit, archives })
+    : post('/api/run/resume-edited', { yaml, resumeEdit }),
   /**
    * edits: [{path: [string|number, ...], value} | {path, remove: true}] => {yaml}
    * A list cannot be appended to by index: set the whole list instead.

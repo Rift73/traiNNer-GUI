@@ -148,10 +148,13 @@ export function lockedStartArchives(s) {
   return Array.from(paths, ([version, path]) => ({ version, path }));
 }
 
-async function confirmStart(name, review, archives) {
-  const title = `Start training ${name}?`;
+export const resumeLabel = (context) => `Resume from iteration ${fmt.int(context.iteration)}`;
+
+async function confirmStart(name, review, archives, resumeEdit) {
+  const label = resumeEdit ? resumeLabel(resumeEdit) : 'Start training';
+  const title = resumeEdit ? `Resume ${name}?` : `Start training ${name}?`;
   if (!archives.length) {
-    return await confirmDialog({ title, body: review, confirmLabel: 'Start training' }) ? [] : null;
+    return await confirmDialog({ title, body: review, confirmLabel: label }) ? [] : null;
   }
   if (!window.isSecureContext) {
     toast('Open the GUI on localhost or over HTTPS to enter an archive password.', { kind: 'err' });
@@ -172,7 +175,7 @@ async function confirmStart(name, review, archives) {
   const { close, closed } = openDialog({ title, body: form });
   form.append(h('div', { class: 'row' },
     h('button', { type: 'button', class: 'btn', onclick: () => close() }, 'Cancel'),
-    h('button', { type: 'submit', class: 'btn btn--primary' }, 'Start training')));
+    h('button', { type: 'submit', class: 'btn btn--primary' }, label)));
   let entries = null;
   form.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -194,6 +197,11 @@ async function confirmStart(name, review, archives) {
 export async function startTraining() {
   const s = checkedRecipe('starting training');
   if (!s) return false;
+  if (!s.configCurrent) {
+    recipe.checkNow();
+    toast('Wait for the recipe check to finish.');
+    return false;
+  }
   const { errors, warnings } = countIssues(s.issues);
   const archives = lockedStartArchives(s);
   if ((!s.ok || errors > 0) && !archives.length) {
@@ -209,7 +217,7 @@ export async function startTraining() {
   const body = h(
     'div',
     { class: 'stack' },
-    h('p', null, `Training starts now on the trainer machine with the recipe text as it is${recipe.isDirty() ? ' (it has unsaved changes)' : ''}.`),
+    h('p', null, s.resumeEdit ? `Continue this run from iteration ${fmt.int(s.resumeEdit.iteration)} with the edited recipe.` : `Training starts now on the trainer machine with the recipe text as it is${recipe.isDirty() ? ' (it has unsaved changes)' : ''}.`),
     reviewBlock(s),
     warnings > 0 ? h('p', null, `The check reported ${warnings === 1 ? '1 warning' : `${warnings} warnings`}:`) : null,
     warnings > 0 ? issueList(warningItems) : null,
@@ -221,9 +229,9 @@ export async function startTraining() {
   const yaml = s.yaml;
   const attempt = async (retry = false) => {
     try {
-      const entries = retry && !archives.length ? [] : await confirmStart(name, body, archives);
+      const entries = retry && !archives.length ? [] : await confirmStart(name, body, archives, s.resumeEdit);
       if (!entries) return false;
-      const pending = runs.start(yaml, requestId, entries);
+      const pending = s.resumeEdit ? api.resumeEdited(yaml, s.resumeEdit, entries) : runs.start(yaml, requestId, entries);
       // Fetch serializes synchronously. A retry asks again using the same request ID.
       entries.length = 0;
       const run = await pending;
@@ -232,7 +240,11 @@ export async function startTraining() {
       if (run?.status === 'failed') {
         toast(`Training did not start: ${run.error || 'the trainer ended at once.'}`, { kind: 'err' });
       } else {
-        toast(`Started training ${run?.name ?? name}.`, { kind: 'ok' });
+        toast(s.resumeEdit ? `Resumed ${name} from iteration ${fmt.int(s.resumeEdit.iteration)}.` : `Started training ${run?.name ?? name}.`, { kind: 'ok' });
+      }
+      if (s.resumeEdit) {
+        if (recipe.get().resumeEdit === s.resumeEdit && recipe.get().yaml === yaml) recipe.close();
+        runs.refresh();
       }
       go(run && run.id !== undefined ? runHref(run.id) : '#/runs');
       return true;
@@ -240,7 +252,7 @@ export async function startTraining() {
       if (error.status === 409) {
         toast(`Training did not start: the trainer is in use. ${error.message}`, {
           kind: 'err',
-          action: { label: 'Add to queue', run: () => addToQueue() },
+          action: s.resumeEdit ? undefined : { label: 'Add to queue', run: () => addToQueue() },
         });
       } else if (error.status === 422 && Array.isArray(error.issues) && error.issues.length) {
         openDialog({
@@ -271,6 +283,10 @@ export async function startTraining() {
 export async function addToQueue() {
   const s = checkedRecipe('adding to the queue');
   if (!s) return null;
+  if (s.resumeEdit) {
+    toast('Use Resume in the recipe editor to continue this run.');
+    return null;
+  }
   const { errors, warnings } = countIssues(s.issues);
   const name = s.summary?.name || s.name || 'this recipe';
   const hasErrors = !s.ok || errors > 0;
@@ -499,7 +515,7 @@ export async function saveRecipe() {
  *   nothing is discarded and nothing is asked. The caller checks that the text did not change meanwhile.
  * @returns {Promise<boolean>}
  */
-export async function openAsRecipe({ yaml, name = '', label, derived = false }) {
+export async function openAsRecipe({ yaml, name = '', label, derived = false, resumeEdit = null }) {
   if (typeof yaml !== 'string' || !yaml) {
     toast('There is no recipe text to open.', { kind: 'err' });
     return false;
@@ -513,7 +529,7 @@ export async function openAsRecipe({ yaml, name = '', label, derived = false }) 
     });
     if (!ok) return false;
   }
-  recipe.load({ path: null, name, yaml }, { label, saved: false });
+  recipe.load({ path: null, name, yaml }, { label, saved: false, resumeEdit });
   go('#/recipe');
   return true;
 }

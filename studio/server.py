@@ -342,6 +342,11 @@ class Services:
         with studio_admission(self.root):
             return self._post(route, body)
 
+    def _edited_resume(self, body, text, **options):
+        binding = required(body, "resumeEdit", dict)
+        return self.runs.resume_editor(required(binding, "id"), attempt_id=required(binding, "attemptId"),
+                                       binding=binding, yaml_text=text, **options)
+
     def _post(self, route, body):
         if route in ("/api/archives/unlock", "/api/archives/forget"):
             from trainner_data import archive_keys
@@ -463,7 +468,19 @@ class Services:
             from .files import list_folder
             return list_folder(body,self.root)
         if route == "/api/preflight":
-            return preflight(required(body,"yaml"), self.library)
+            text = required(body, "yaml")
+            check = preflight(text, self.library)
+            if "resumeEdit" in body and "actions" in check["summary"]:
+                issues = self._edited_resume(body, text)["issues"]
+                check["issues"].extend(issues)
+                if issues:
+                    check["ok"] = False
+            return check
+        if route == "/api/run/resume-recipe":
+            return self.runs.resume_editor(required(body, "id"), attempt_id=required(body, "attemptId"),
+                                           quick=required(body, "quick", dict) if "quick" in body else None)
+        if route == "/api/run/recipe-from-weights":
+            return self._edited_resume(body, required(body, "yaml"), weights_only=True)
         if route == "/api/recipes/import-neosr":
             from .neosr import import_toml
             if "archiveRunId" in body:
@@ -483,11 +500,11 @@ class Services:
         if route == "/api/data/scan":
             from .data import scan_request
             return scan_request(body)
-        if route in ("/api/runs", "/api/archives/start"):
+        if route in ("/api/runs", "/api/archives/start", "/api/run/resume-edited", "/api/archives/resume"):
             from trainner_data.archive_keys import for_this_launch
 
             credentials = None
-            if route == "/api/archives/start":
+            if route in ("/api/archives/start", "/api/archives/resume"):
                 if not self.archive_session:
                     raise ValueError("This host cannot securely store archive passwords.")
                 credentials = launch_credentials(body)
@@ -503,6 +520,8 @@ class Services:
                 raise RecipeRejected(check["issues"])
             grant = for_this_launch({v: p for v, (p, _) in credentials.items()}) if credentials else nullcontext()
             with grant:
+                if route in ("/api/run/resume-edited", "/api/archives/resume"):
+                    return self._edited_resume(body, launch_text(text, check["config"], self.root), launch=True)
                 return self.runs.start(launch_text(text, check["config"], self.root), request_id,
                                        input_precondition=condition)
         if route == "/api/runs/checkpoint":
@@ -633,7 +652,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 self._json({"error":"Use application/json."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                 return
-            if route in ("/api/archives/unlock", "/api/archives/start") and not self.services.archive_session:
+            if route in ("/api/archives/unlock", "/api/archives/start", "/api/archives/resume") and not self.services.archive_session:
                 self.close_connection = True
                 self._json({"error": "This host cannot securely store archive passwords."}, HTTPStatus.SERVICE_UNAVAILABLE)
                 return

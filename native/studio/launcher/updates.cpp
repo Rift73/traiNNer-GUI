@@ -128,29 +128,29 @@ struct Asset {
 
 struct UpdateBaseline {
     Version version;
-    bool include_version;
+    // Preview ZIPs can be replaced without changing the release tag. A manual
+    // installation has no receipt yet and can adopt the published asset once.
+    std::optional<std::uint64_t> preview_asset;
 
-    // A bare version represents an installed release and excludes the same tag.
-    UpdateBaseline(const Version& version, bool include_version = false)
-        : version(version), include_version(include_version) {}
+    UpdateBaseline(const Version& version, std::optional<std::uint64_t> asset = std::nullopt)
+        : version(version), preview_asset(asset) {}
 
-    bool accepts(const Version& candidate) const {
-        return include_version ? !(candidate < version) : version < candidate;
+    bool accepts(const Version& candidate, std::uint64_t id) const {
+        return version < candidate || (!(candidate < version) && preview_asset && id > *preview_asset);
     }
 
-    void exclude_seen(const Version& seen) {
-        if (seen < version) return;
-        version = seen;
-        include_version = false;
+    void exclude_seen(const Release& seen) {
+        if (!accepts(seen.version, seen.id)) return;
+        version = seen.version;
+        preview_asset = seen.version.stable ? std::nullopt : std::optional(seen.id);
     }
 };
 
 UpdateBaseline update_baseline(const Version& own, const std::optional<Release>& current) {
-    // A manually opened newer package can adopt its own tag through the verified cache.
-    if (!current) return {own, false};
-    if (current->version < own) return {own, true};
-    if (replaced_preview3(*current) && !(own < current->version)) return {own, true};
-    return {current->version, false};
+    if (current && (current->version < own || (replaced_preview3(*current) && !(own < current->version))))
+        return {own, 0};
+    if (!current) return own.stable ? UpdateBaseline(own) : UpdateBaseline(own, 0);
+    return current->version.stable ? UpdateBaseline(current->version) : UpdateBaseline(current->version, current->id);
 }
 
 [[noreturn]] void win_error(const char* message) {
@@ -223,7 +223,7 @@ bool recent(const path& marker, std::chrono::seconds duration) {
 
 path discovery_stamp(const path& root, const char* name, const UpdateBaseline& baseline) {
     // An older install's check must not delay discovery of the manually opened tag.
-    if (baseline.include_version) {
+    if (baseline.preview_asset == 0) {
         const auto revision = std::string_view(TRAINNER_GUI_RELEASE_TAG) == "v0.1.0-preview.3" ? "-r3" : "";
         return root / (std::string(name) + "-" + TRAINNER_GUI_RELEASE_TAG + revision);
     }
@@ -394,12 +394,16 @@ void consider_releases(const json::JsonArray& releases, const UpdateBaseline& ba
         if (release.GetNamedBoolean(L"draft", true)) continue;
         auto tag = utf8(std::wstring(release.GetNamedString(L"tag_name")));
         const auto version = parse_version(tag);
-        if (!version || !baseline.accepts(*version) || (best && !(best->version < *version))) continue;
+        if (!version || *version < baseline.version || (best && !(best->version < *version))) continue;
         if (baseline.version.stable && !version->stable) continue;
         if (version->stable && release.GetNamedBoolean(L"prerelease", true)) continue;
         for (const auto& item : release.GetNamedArray(L"assets")) {
             const auto asset = item.GetObject();
             if (asset.GetNamedString(L"name") == zip_name && asset.GetNamedString(L"state") == L"uploaded") {
+                const auto id = asset.GetNamedNumber(L"id");
+                if (!std::isfinite(id) || id <= 0 || id >= 9007199254740992.0 || id != std::floor(id))
+                    throw std::runtime_error("GitHub returned an invalid release asset ID.");
+                if (!baseline.accepts(*version, static_cast<std::uint64_t>(id))) continue;
                 if (tag == "v0.1.0-preview.3" && superseded_preview3_asset(asset.GetNamedNumber(L"id"))) continue;
                 best = ListedAsset{std::move(tag), *version, asset};
                 break;
@@ -584,7 +588,8 @@ void prepare(const path& root, const Release& release) {
 
 bool needs_preparation(const std::optional<Release>& candidate, const std::optional<Release>& pending,
                        const UpdateBaseline& baseline) {
-    return candidate && baseline.accepts(candidate->version) && (!pending || pending->version < candidate->version);
+    return candidate && baseline.accepts(candidate->version, candidate->id)
+        && (!pending || update_baseline(pending->version, pending).accepts(candidate->version, candidate->id));
 }
 
 void background(const path& profile, const path& root, const Version& own_version) {
@@ -601,8 +606,8 @@ void background(const path& profile, const path& root, const Version& own_versio
     if (needs_preparation(candidate, pending, baseline)) prepare(root, *candidate);
     if (!discovery_due(root, baseline)) return;
     auto available = baseline;
-    if (pending) available.exclude_seen(pending->version);
-    if (candidate) available.exclude_seen(candidate->version);
+    if (pending) available.exclude_seen(*pending);
+    if (candidate) available.exclude_seen(*candidate);
 
     host::atomic_text(discovery_stamp(root, "check-attempt", baseline), "\n");
     winrt::init_apartment();
@@ -635,7 +640,7 @@ std::optional<Release> activate(const path& root, const Version& own_version,
                                 std::optional<Release> current) {
     auto pending = selection(root, L"pending");
     auto newer = [&] {
-        return pending && update_baseline(own_version, current).accepts(pending->version);
+        return pending && update_baseline(own_version, current).accepts(pending->version, pending->id);
     };
     if (!newer()) return current;
     const auto lock = update_lock(root);
@@ -702,13 +707,21 @@ void schedule(const path& root, const UpdateBaseline& baseline, const Release* a
 
 } // namespace
 
-void check_managed_source(const path& profile_folder, const std::string& payload) {
+void check_managed_source(const path& profile_folder, const path& folder, const std::string& payload) {
     const auto root = profile_folder / L"updates";
     const auto current = selection(root, L"current");
     if (!current) return;
     const auto own_version = parse_version(TRAINNER_GUI_RELEASE_TAG);
     const auto source = open_file(current->folder(root) / source_name, FILE_SHARE_READ);
-    if (!own_version || !update_baseline(*own_version, current).accepts(*own_version)
+    // An equal-tag backend change must come from the verified candidate or pending slot.
+    std::uint64_t asset_id = 0;
+    for (auto receipt : {L"candidate", L"pending"}) {
+        const auto slot = selection(root, receipt);
+        if (slot && slot->tag == TRAINNER_GUI_RELEASE_TAG && host::same_text(
+                slot->folder(root).lexically_normal().native(), folder.lexically_normal().native()))
+            asset_id = slot->id;
+    }
+    if (!own_version || !update_baseline(current->version, current).accepts(*own_version, asset_id)
         || !source || host::sha256(source.get()) != payload)
         throw host::Exit(busy, "The installed Windows release does not match the selected managed backend "
                                "or is already as new as this update.");
@@ -728,7 +741,8 @@ std::optional<int> dispatch(const path& exe_folder, const path& profile_folder,
     if (forwarded_call) {
         args.erase(args.begin());
         AttachConsole(ATTACH_PARENT_PROCESS);
-        return {};
+        // An older shortcut delegates here after applying its version-only rules.
+        // The installed launcher must also consider a pending same-tag revision.
     }
     if (backend) return {};
     const auto own_version = parse_version(TRAINNER_GUI_RELEASE_TAG);

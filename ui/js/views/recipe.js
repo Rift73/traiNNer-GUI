@@ -9,7 +9,7 @@ import { recipe } from '../state/recipe.js';
 import { catalog } from '../state/catalog.js';
 import { NO_SCALE_TASKS } from '../state/data.js';
 import { badge, confirmDialog, countIssues, notice, toast } from '../ui.js';
-import { addToQueue, lockedStartArchives, saveRecipe, startTraining } from '../actions.js';
+import { addToQueue, lockedStartArchives, openAsRecipe, resumeLabel, saveRecipe, startTraining } from '../actions.js';
 import { resumeFacts } from '../recipe/resume.js';
 
 const LAYOUTS = [
@@ -168,6 +168,23 @@ export function mount(el) {
     }
   }
 
+  async function startFromWeights() {
+    const draft = recipe.get();
+    const ok = await confirmDialog({
+      title: 'Start a new run from weights?',
+      body: `Keep your recipe edits and use the weights from iteration ${fmt.int(draft.resumeEdit.iteration)}. The new run starts at iteration 0 with a fresh optimizer and schedule.`,
+      confirmLabel: 'Prepare new run',
+    });
+    if (!ok) return;
+    try {
+      const fresh = await api.recipeFromWeights(draft.yaml, draft.resumeEdit);
+      if (disposed || recipe.get().yaml !== draft.yaml || recipe.get().resumeEdit !== draft.resumeEdit) return;
+      await openAsRecipe({ yaml: fresh.yaml, name: draft.name, label: draft.baseLabel, derived: true });
+    } catch (error) {
+      toast(error.message, { kind: 'err' });
+    }
+  }
+
   function renderBar(body = root.querySelector('.recipe__body')) {
     if (!barEl) return;
     const s = recipe.get();
@@ -192,7 +209,10 @@ export function mount(el) {
       facts.push(h('span', { class: 'recipe__fact', title: about || null }, h('span', { class: 'muted' }, 'Continues from '), at));
     }
 
-    if (s.configCurrent && (s.config?.path?.resume_state || s.config?.auto_resume)) {
+    if (s.resumeEdit) {
+      facts.push(h('button', { class: 'btn btn--sm', type: 'button', disabled: Boolean(s.pending),
+        onclick: startFromWeights }, 'Start new run from weights…'));
+    } else if (s.configCurrent && (s.config?.path?.resume_state || s.config?.auto_resume)) {
       facts.push(h('button', {
         class: 'btn btn--sm', type: 'button', onclick: detachCheckpoint, disabled: Boolean(s.pending),
         title: 'Remove resume state and restore the original starting weights. Keep edits to this recipe.',
@@ -211,7 +231,7 @@ export function mount(el) {
     const busy = checking && s.check !== 'failed' ? h('span', { class: 'spinner', role: 'img', 'aria-label': 'Checking', title: 'Checking' }) : null;
 
     const layout = body?.dataset.layout ?? 'split';
-    const canStart = s.check === 'done' && ((s.ok && errors === 0) || needsPassword) && s.pending === 0;
+    const canStart = s.configCurrent && s.check === 'done' && ((s.ok && errors === 0) || needsPassword) && s.pending === 0;
 
     setChildren(
       barEl,
@@ -274,7 +294,7 @@ export function mount(el) {
           openVramTest();
         } }, 'VRAM test'),
         h('button', { class: 'btn', type: 'button', disabled: s.saving, onclick: () => saveRecipe() }, s.saving ? 'Saving…' : 'Save recipe'),
-        h(
+        !s.resumeEdit && h(
           'button',
           {
             class: 'btn',
@@ -293,7 +313,7 @@ export function mount(el) {
             title: canStart ? '' : 'Available once the recipe passes its check.',
             onclick: () => startTraining(),
           },
-          'Start training',
+          s.resumeEdit ? resumeLabel(s.resumeEdit) : 'Start training',
         ),
       ),
     );
@@ -304,7 +324,7 @@ export function mount(el) {
   const barSignature = () => {
     const s = recipe.get();
     const { errors, warnings } = countIssues(s.issues);
-    return JSON.stringify([s.summary, s.name, s.baseLabel, s.path, s.check, s.hasResult, s.ok, lockedStartArchives(s).length, errors, warnings, s.pending > 0, s.saving, recipe.isDirty(), s.savedYaml === null, catalog.get().phase]);
+    return JSON.stringify([s.resumeEdit, s.configCurrent, s.summary, s.name, s.baseLabel, s.path, s.check, s.hasResult, s.ok, lockedStartArchives(s).length, errors, warnings, s.pending > 0, s.saving, recipe.isDirty(), s.savedYaml === null, catalog.get().phase]);
   };
 
   function sync() {

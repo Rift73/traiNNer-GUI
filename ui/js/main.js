@@ -12,7 +12,7 @@ import { catalog } from './state/catalog.js';
 import { videoPrep, counts as videoCounts, jobActive, exampleUnchosen, VIDEO_DATASET } from './state/video-prep.js';
 import { revealVideoPanel, askAndPrepare } from './recipe/video-prep.js';
 import { countIssues, loading, notice, toast, confirmOnPhone } from './ui.js';
-import { startTraining, lockedStartArchives, addToQueue, go, runHref, queueHref } from './actions.js';
+import { startTraining, resumeLabel, lockedStartArchives, addToQueue, go, runHref, queueHref } from './actions.js';
 
 const VIEWS = {
   data: { title: 'Data', load: () => import('./views/data.js') },
@@ -345,6 +345,11 @@ function nextStep() {
     return { tone: 'err', text: `The recipe could not be checked: ${r.checkError}`, action: { label: 'Check again', run: () => recipe.checkNow() } };
   }
   if (!r.hasResult) return { tone: '', text: 'Checking the recipe…' };
+
+  if (r.resumeEdit && (r.ok || lockedStartArchives(r).length)) {
+    return { tone: 'ok', text: `Continue ${r.name} with the edited recipe.`,
+      action: { label: resumeLabel(r.resumeEdit), run: () => startTraining(), primary: true } };
+  }
 
   // Clip training: the videos need their indexes before training, whatever else is still unset.
   const video = videoStep(r);
